@@ -1,0 +1,4 @@
+---
+# Oldest Neovim that LazyVim supports (https://www.lazyvim.org, Requirements).
+nvim_minimum_version: "0.11.2"
+nvim_linux_release: "0.12.6"  ## Neovim release installed on Linux when the distribution's package is too old for LazyVim

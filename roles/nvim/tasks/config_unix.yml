@@ -5,8 +5,41 @@
     state: directory
     mode: "0755"
 
-- name: Install init.lua
+# Files only: lazy-lock.json and lazyvim.json, which Neovim writes next to
+# these, are left alone, so a rerun changes nothing and plugin updates made
+# inside Neovim survive.
+- name: Deploy the LazyVim configuration
   ansible.builtin.copy:
-    src: init.lua
-    dest: "{{ ansible_facts['env']['HOME'] }}/.config/nvim/init.lua"
+    src: nvim/
+    dest: "{{ ansible_facts['env']['HOME'] }}/.config/nvim/"
     mode: "0644"
+    directory_mode: "0755"
+  notify: Sync Neovim plugins
+
+# ~/.local/bin first: that is where install_linux.yml links a release when the
+# distribution's own package is too old, and Ansible's PATH may not include it.
+- name: Read the installed Neovim version
+  ansible.builtin.command: nvim --version
+  environment:
+    PATH: "{{ ansible_facts['env']['HOME'] }}/.local/bin:{{ ansible_facts['env']['PATH'] }}"
+  register: nvim_installed_version
+  changed_when: false
+  failed_when: false
+
+- name: Record whether Neovim can run LazyVim
+  ansible.builtin.set_fact:
+    nvim_runs_lazyvim: >-
+      {{
+        nvim_installed_version.rc == 0
+        and (nvim_installed_version.stdout | regex_search('[0-9]+[.][0-9]+[.][0-9]+') | default('0', true))
+            is version(nvim_minimum_version, '>=')
+      }}
+
+- name: Warn when Neovim is too old for LazyVim
+  ansible.builtin.debug:
+    msg: >-
+      LazyVim needs Neovim {{ nvim_minimum_version }} or newer, and this machine
+      has {{ nvim_installed_version.stdout_lines | default(['none on PATH']) | first }}.
+      The configuration was deployed, but Neovim will refuse to load it until
+      it is upgraded.
+  when: not nvim_runs_lazyvim
