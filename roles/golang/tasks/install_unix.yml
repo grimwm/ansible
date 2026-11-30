@@ -6,17 +6,8 @@
       community.general.homebrew:
         name: go
         state: present
-
-    # A previous version of this role installed a pinned tarball here and
-    # exported GOROOT pointing at it. That install went stale (1.25.6) and,
-    # still first on PATH with GOROOT pinned, corrupted every build the day
-    # a repo required a newer toolchain ("compile: version X does not match
-    # go tool version Y"). Homebrew owns the toolchain now; the old install
-    # must not linger where it can shadow it.
-    - name: Remove legacy pinned Go installation
-      ansible.builtin.file:
-        path: "{{ ansible_facts['env']['HOME'] }}/.local/go"
-        state: absent
+    # The legacy pinned install in ~/.local/go is removed in config.yml, once
+    # the shell drop-ins no longer export GOROOT pointing at it.
 
 - name: Install Go from tarball (Linux)
   when: ansible_facts["os_family"] != "Darwin"
