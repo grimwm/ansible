@@ -59,7 +59,7 @@ config deployment:
 | `config` | Dotfile and shell drop-in deployment, no package management |
 
 `--tags config` is the useful one day to day: it pushes edited dotfiles
-(`tmux.conf`, `init.lua`, `base.zsh`, `kitty.conf`, git settings) without
+(`tmux.conf`, the Neovim config, `base.zsh`, `kitty.conf`, git settings) without
 touching a package manager, so it's fast and needs no sudo.
 
 ```bash
@@ -202,7 +202,7 @@ roles/<name>/
   tasks/main.yml    Imports install.yml and/or config.yml, applying those tags
   tasks/install*.yml  Per-OS install steps
   tasks/config*.yml   Per-OS config deployment
-  files/            Config deployed verbatim (tmux.conf, init.lua, base.zsh, ...)
+  files/            Config deployed verbatim (tmux.conf, nvim/, base.zsh, ...)
   defaults/         Overridable variables
 ```
 
