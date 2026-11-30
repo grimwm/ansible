@@ -33,7 +33,6 @@
   vars:
     nvim_release_dir: "{{ ansible_facts['env']['HOME'] }}/.local/nvim"
     nvim_release_arch: "{{ 'arm64' if ansible_facts.architecture in ['arm64', 'aarch64'] else 'x86_64' }}"
-    nvim_release_tarball: "/tmp/nvim-{{ nvim_linux_release }}.tar.gz"
   block:
     - name: Check the installed Neovim release
       ansible.builtin.command: "{{ nvim_release_dir }}/bin/nvim --version"
@@ -57,24 +56,41 @@
             state: directory
             mode: "0755"
 
+        # A private, unpredictably named file rather than a fixed path in
+        # /tmp, where another local user could plant a tarball beforehand;
+        # the pinned digest rejects anything that is not the release itself.
+        # tempfile creates nothing in check mode, so the tasks that need its path
+        # are skipped there rather than failing a dry run.
+        - name: Create a private file for the Neovim download
+          ansible.builtin.tempfile:
+            state: file
+            suffix: .tar.gz
+          register: nvim_release_download
+          when: not ansible_check_mode
+
         - name: Download the Neovim release
           ansible.builtin.get_url:
             url: "https://github.com/neovim/neovim/releases/download/v{{ nvim_linux_release }}/nvim-linux-{{ nvim_release_arch }}.tar.gz"
-            dest: "{{ nvim_release_tarball }}"
-            mode: "0644"
+            dest: "{{ nvim_release_download.path }}"
+            checksum: "sha256:{{ nvim_linux_release_sha256[nvim_release_arch] }}"
+            force: true
+            mode: "0600"
+          when: not ansible_check_mode
 
         - name: Extract the Neovim release
           ansible.builtin.unarchive:
-            src: "{{ nvim_release_tarball }}"
+            src: "{{ nvim_release_download.path }}"
             dest: "{{ nvim_release_dir }}"
             remote_src: true
             extra_opts: [--strip-components=1]
             creates: "{{ nvim_release_dir }}/bin/nvim"
+          when: not ansible_check_mode
 
         - name: Remove the downloaded Neovim release
           ansible.builtin.file:
-            path: "{{ nvim_release_tarball }}"
+            path: "{{ nvim_release_download.path }}"
             state: absent
+          when: not ansible_check_mode
 
     - name: Ensure ~/.local/bin exists
       ansible.builtin.file:

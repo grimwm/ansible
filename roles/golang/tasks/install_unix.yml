@@ -42,21 +42,39 @@
             state: directory
             mode: "0755"
 
+        # A private, unpredictably named file rather than a fixed path in
+        # /tmp, where another local user could plant a tarball beforehand.
+        # The digest is the one Google publishes beside each release, so it
+        # follows golang_version without a pin to maintain here.
+        # tempfile creates nothing in check mode, so the tasks that need its path
+        # are skipped there rather than failing a dry run.
+        - name: Create a private file for the Go download
+          ansible.builtin.tempfile:
+            state: file
+            suffix: .tar.gz
+          register: golang_download
+          when: not ansible_check_mode
+
         - name: Download Go tarball
           ansible.builtin.get_url:
-            url: "https://go.dev/dl/go{{ golang_version }}.linux-{{ golang_arch }}.tar.gz"
-            dest: "/tmp/go{{ golang_version }}.tar.gz"
-            mode: "0644"
+            url: "https://dl.google.com/go/go{{ golang_version }}.linux-{{ golang_arch }}.tar.gz"
+            dest: "{{ golang_download.path }}"
+            checksum: "sha256:https://dl.google.com/go/go{{ golang_version }}.linux-{{ golang_arch }}.tar.gz.sha256"
+            force: true
+            mode: "0600"
+          when: not ansible_check_mode
 
         - name: Extract Go tarball to install directory
           ansible.builtin.unarchive:
-            src: "/tmp/go{{ golang_version }}.tar.gz"
+            src: "{{ golang_download.path }}"
             dest: "{{ golang_install_dir }}"
             remote_src: true
             extra_opts: [--strip-components=1]
             creates: "{{ golang_install_dir }}/bin/go"
+          when: not ansible_check_mode
 
         - name: Remove downloaded tarball
           ansible.builtin.file:
-            path: "/tmp/go{{ golang_version }}.tar.gz"
+            path: "{{ golang_download.path }}"
             state: absent
+          when: not ansible_check_mode
