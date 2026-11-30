@@ -7,18 +7,28 @@
 - name: Install Rust via rustup
   when: not rust_rustup_bin.stat.exists
   block:
+    # A private, unpredictably named file rather than a fixed path in /tmp,
+    # where another local user could plant a script that would then be run.
+    # rustup publishes no digest for this script, which changes in place.
+    - name: Create a private file for the rustup installer
+      ansible.builtin.tempfile:
+        state: file
+        suffix: .sh
+      register: rust_rustup_installer
+
     - name: Download the rustup installer
       ansible.builtin.get_url:
         url: https://sh.rustup.rs
-        dest: /tmp/rustup-init.sh
-        mode: "0755"
+        dest: "{{ rust_rustup_installer.path }}"
+        force: true
+        mode: "0700"
 
     - name: Run the rustup installer
       ansible.builtin.command:
-        cmd: sh /tmp/rustup-init.sh -y
+        cmd: sh {{ rust_rustup_installer.path }} -y
         creates: "{{ ansible_facts['env']['HOME'] }}/.cargo/bin/rustup"
 
     - name: Remove the rustup installer
       ansible.builtin.file:
-        path: /tmp/rustup-init.sh
+        path: "{{ rust_rustup_installer.path }}"
         state: absent
