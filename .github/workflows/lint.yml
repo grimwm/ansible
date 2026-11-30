@@ -11,7 +11,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Install Ansible and ansible-lint
-        run: pip install ansible ansible-lint==26.4.0
+      # `make lint` installs the pinned ansible-lint itself, exactly as it does
+      # on a developer machine.
       - name: Lint
         run: make lint

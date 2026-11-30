@@ -12,6 +12,14 @@ ARGS ?=
 # Files scanned by `make vars` for variables documented with a `## ` comment.
 VAR_SOURCES := site.yml $(wildcard roles/*/defaults/main.yml)
 
+# ansible-lint runs from a private virtualenv at the version pinned here, so a
+# local run and CI lint with the same release whatever the OS packages ship.
+# Bump the pin to upgrade; the next `make lint` rebuilds the virtualenv.
+ANSIBLE_LINT_VERSION := 26.11.1
+PYTHON ?= python3
+LINT_VENV := .venv-lint
+LINT_STAMP := $(LINT_VENV)/.ansible-lint-$(ANSIBLE_LINT_VERSION)
+
 .PHONY: help vars tags lint provision provision-dev
 
 help: ## Show this help
@@ -41,9 +49,17 @@ tags: ## List available --tags values
 		tr ',' '\n' | sed 's/^ *//;s/ *$$//' | sort -u | \
 		awk 'NF {printf "  %s\n", $$0}'
 
-lint: ## Lint the playbook and roles with ansible-lint
-	@command -v ansible-lint >/dev/null || { echo 'ansible-lint is missing; see Prerequisites in README.md' >&2; exit 1; }
-	ansible-lint
+# The stamp is written last, so an interrupted install is rebuilt from scratch.
+$(LINT_STAMP):
+	@command -v $(PYTHON) >/dev/null || { echo '$(PYTHON) is missing; see Prerequisites in README.md' >&2; exit 1; }
+	@rm -rf $(LINT_VENV)
+	@$(PYTHON) -m venv $(LINT_VENV) || { rm -rf $(LINT_VENV); \
+		echo '$(PYTHON) cannot create a virtualenv; on Debian/Ubuntu run: sudo apt install python3-venv' >&2; exit 1; }
+	$(LINT_VENV)/bin/python -m pip install --quiet --disable-pip-version-check ansible ansible-lint==$(ANSIBLE_LINT_VERSION)
+	@touch $@
+
+lint: $(LINT_STAMP) ## Lint the playbook and roles (installs a pinned ansible-lint on first run)
+	. $(LINT_VENV)/bin/activate && ansible-lint
 
 provision: ## Provision this machine
 	$(PLAYBOOK) $(BECOME_FLAG) $(ARGS)

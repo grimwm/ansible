@@ -85,7 +85,7 @@ you pass `dev_machine=true` (which is what `make provision-dev` does).
 | `homebrew` | | macOS only: installs Homebrew if missing and resolves the `brew` path for later roles (Apple Silicon or Intel). |
 | `zsh` | | Installs zsh on Linux. Creates `~/.zshrc.d/`, adds a sourcing loop to `~/.zshrc`, and deploys `base.zsh` (PATH additions, `ll`/`ltr` aliases, completion setup). |
 | `bash` | | Creates `~/.bashrc.d/`, adds a sourcing loop to `~/.bashrc`, sources `~/.bashrc` from `~/.bash_profile` for login shells, and deploys `base.sh` (a two-argument `cd` matching zsh's builtin). |
-| `golang` | yes | Installs the Go toolchain from `go.dev` into `~/.local/go`, replacing it when the installed version doesn't match `golang_version`. Adds Go to PATH via shell drop-ins (Unix) or `GOROOT` + user PATH (Windows). |
+| `golang` | yes | Installs the Go toolchain: Homebrew on macOS, and elsewhere the `go.dev` release pinned by `golang_version` into `~/.local/go`, replaced when the installed version doesn't match. Sets `GOPATH` to `~/.local/share/go` and adds Go to PATH via shell drop-ins (Unix, which leave `GOROOT` unset) or `GOROOT` + user PATH (Windows). |
 | `rust` | yes | Installs Rust via `rustup`. Deploys a zsh drop-in (Unix) or adds `~/.cargo/bin` to the user PATH (Windows). |
 | `nvim` | yes | Installs Neovim — apt/dnf on Linux, Homebrew on macOS, winget on Windows — plus the tree-sitter CLI on Linux and macOS. Deploys `init.lua` to `~/.config/nvim` or `%LOCALAPPDATA%\nvim`. |
 | `git` | yes | Sets global git config on Unix: identity (only if `git_user_name`/`git_user_email` are set), aliases (`st`, `ci`, `co`, `br`, `amend`, `unstage`, `last`), `init.defaultBranch=main`, merge-on-pull, colored output, and prune-on-fetch. Deploys a git-aware prompt to `~/.zshrc.d/` and `~/.bashrc.d/`. |
@@ -137,18 +137,12 @@ sudo dnf install ansible
 
 Changes to the playbook must pass `make lint`, which runs `ansible-lint` with
 the `production` profile (`.ansible-lint`); CI runs the same check on every
-pull request. Install it next to Ansible:
-
-```bash
-# macOS
-brew install ansible-lint
-
-# Debian/Ubuntu
-sudo apt install ansible-lint
-
-# Fedora/RHEL
-sudo dnf install ansible-lint
-```
+pull request. There is nothing to install: the first `make lint` builds a
+private virtualenv in `.venv-lint/` holding the `ansible-lint` release pinned in
+the `Makefile`, the same one CI uses. It needs only `python3` with the `venv`
+module, which macOS and Fedora/RHEL include; on Debian/Ubuntu add it with
+`sudo apt install python3-venv`. On Windows run it inside WSL, like Ansible
+itself.
 
 If you're on `ansible-core` instead, install the collections explicitly:
 
