@@ -25,6 +25,30 @@
     mode: "0644"
   when: ansible_facts["os_family"] != "Windows"
 
+# A previous version of this role installed a pinned tarball in ~/.local/go on
+# macOS and exported GOROOT pointing at it. That install went stale (1.25.6)
+# and, still first on PATH with GOROOT pinned, corrupted every build the day a
+# repo required a newer toolchain ("compile: version X does not match go tool
+# version Y"). Homebrew owns the macOS toolchain now, so the old install must
+# not linger where it can shadow it.
+#
+# It is removed here rather than at install time, and only once Homebrew's go
+# exists: the drop-ins deployed above are what stop exporting the old GOROOT,
+# and go refuses to run at all while GOROOT names a missing directory.
+- name: Check for Homebrew Go (macOS)
+  ansible.builtin.stat:
+    path: "{{ homebrew_brew_bin | default('/opt/homebrew/bin/brew') | dirname }}/go"
+  register: golang_homebrew_go
+  when: ansible_facts["os_family"] == "Darwin"
+
+- name: Remove legacy pinned Go installation (macOS)
+  ansible.builtin.file:
+    path: "{{ ansible_facts['env']['HOME'] }}/.local/go"
+    state: absent
+  when:
+    - ansible_facts["os_family"] == "Darwin"
+    - golang_homebrew_go.stat.exists
+
 - name: Set Go environment variables (Windows)
   ansible.windows.win_environment:
     name: "{{ item.name }}"

@@ -1,3 +1,7 @@
 ---
 # The strictest profile; `make lint` and CI both run ansible-lint with this.
 profile: production
+# `make lint` keeps its own ansible-lint here. Git-ignored already, but outside
+# a git checkout ansible-lint would otherwise walk into it.
+exclude_paths:
+  - .venv-lint/
