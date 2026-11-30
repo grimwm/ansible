@@ -1,5 +1,7 @@
 # Base bash configuration
 
+export PATH="$HOME/.local/bin:$PATH"
+
 # Two-argument cd, matching zsh's builtin: `cd old new` replaces the first
 # occurrence of old in $PWD with new. Quoting $1 keeps glob characters literal.
 cd() {

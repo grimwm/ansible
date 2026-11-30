@@ -87,7 +87,7 @@ you pass `dev_machine=true` (which is what `make provision-dev` does).
 | `bash` | | Creates `~/.bashrc.d/`, adds a sourcing loop to `~/.bashrc`, sources `~/.bashrc` from `~/.bash_profile` for login shells, and deploys `base.sh` (a two-argument `cd` matching zsh's builtin). |
 | `golang` | yes | Installs the Go toolchain: Homebrew on macOS, and elsewhere the `go.dev` release pinned by `golang_version` into `~/.local/go`, replaced when the installed version doesn't match. Sets `GOPATH` to `~/.local/share/go` and adds Go to PATH via shell drop-ins (Unix, which leave `GOROOT` unset) or `GOROOT` + user PATH (Windows). |
 | `rust` | yes | Installs Rust via `rustup`. Deploys a zsh drop-in (Unix) or adds `~/.cargo/bin` to the user PATH (Windows). |
-| `nvim` | yes | Installs Neovim — apt/dnf on Linux, Homebrew on macOS, winget on Windows — plus the tree-sitter CLI on Linux and macOS. Deploys `init.lua` to `~/.config/nvim` or `%LOCALAPPDATA%\nvim`. |
+| `nvim` | yes | Installs Neovim — apt/dnf on Linux, Homebrew on macOS, winget on Windows — plus the tree-sitter CLI, ripgrep and fd on Linux and macOS (and lazygit on macOS). Where a Linux distribution's Neovim is older than LazyVim needs, the official release goes into `~/.local/nvim`. Deploys a [LazyVim](https://www.lazyvim.org) configuration to `~/.config/nvim` or `%LOCALAPPDATA%\nvim`; see [Neovim](#neovim). |
 | `git` | yes | Sets global git config on Unix: identity (only if `git_user_name`/`git_user_email` are set), aliases (`st`, `ci`, `co`, `br`, `amend`, `unstage`, `last`), `init.defaultBranch=main`, merge-on-pull, colored output, and prune-on-fetch. Deploys a git-aware prompt to `~/.zshrc.d/` and `~/.bashrc.d/`. |
 | `tmux` | | Installs tmux — apt/dnf on Linux, Homebrew on macOS, MSYS2 via winget on Windows — and deploys `tmux.conf`. On Linux with systemd it also adds a drop-in for every `tmux-spawn-*.scope`: a pane survives an OOM kill of one of its processes, and a pane is capped at 75% of RAM. |
 | `kitty` | | Installs the kitty terminal on Linux and macOS and deploys `~/.config/kitty/kitty.conf`. |
@@ -117,6 +117,31 @@ Larger structures — the winget package list, the created Windows directories,
 the git alias list, and the `.wslconfig` resource limits — live in the
 corresponding `roles/*/defaults/main.yml` and are meant to be overridden there or
 via inventory vars.
+
+## Neovim
+
+The editor config is [LazyVim](https://www.lazyvim.org), the distribution
+[Omarchy](https://omarchy.org) ships. Keymaps, options and autocmds are
+LazyVim's own ([keymap reference](https://www.lazyvim.org/keymaps)); the files
+in `roles/nvim/files/nvim/` hold only what differs:
+
+| File | What it changes |
+|------|-----------------|
+| `lua/config/lazy.lua` | The enabled LazyVim extras: neo-tree, prettier, and the Go, PHP, Python and Rust language packs. One `import` line each. |
+| `lua/config/options.lua` | Absolute line numbers, intelephense for PHP, the Go bin directories on `PATH`. |
+| `lua/config/keymaps.lua` | `Esc Esc` also leaves terminal mode in a plain `:terminal`, as it does in LazyVim's own terminals; `Ctrl+w '` opens a new window to the right. |
+| `lua/plugins/` | Catppuccin Mocha, no animated scrolling, neo-tree width and visible dotfiles, clippy for Rust. |
+
+Keys worth knowing: `Space Space` finds files, `Space s g` greps, `Space e`
+toggles the file tree, `Shift+h`/`Shift+l` switch buffers, `Ctrl+/` toggles a
+terminal, and `Esc Esc` leaves terminal mode.
+
+Plugins update from inside Neovim, not from Ansible: lazy.nvim checks in the
+background and `:Lazy update` applies what it found. The role deploys only the
+files above and never touches `lazy-lock.json`, so those updates survive a
+rerun. When the deployed files change, the role runs `:Lazy sync` once,
+headlessly, so the next start is already clean. LazyVim needs Neovim
+`0.11.2` or newer; the role warns when the installed one is older.
 
 ## Prerequisites
 

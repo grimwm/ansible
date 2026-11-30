@@ -1,0 +1,9 @@
+---
+# Installs new plugins, removes dropped ones and moves existing clones to the
+# branch the config asks for, so the next interactive start is already clean.
+- name: Sync Neovim plugins
+  ansible.builtin.command: nvim --headless "+Lazy! sync" +qa
+  environment:
+    PATH: "{{ ansible_facts['env']['HOME'] }}/.local/bin:{{ ansible_facts['env']['PATH'] }}"
+  changed_when: true
+  when: nvim_runs_lazyvim

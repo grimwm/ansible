@@ -4,7 +4,9 @@
     path: "{{ ansible_facts['env']['LOCALAPPDATA'] }}\\nvim"
     state: directory
 
-- name: Install init.lua
+# Files only: lazy-lock.json and lazyvim.json, which Neovim writes next to
+# these, are left alone. Plugins install on the next start of Neovim.
+- name: Deploy the LazyVim configuration
   ansible.windows.win_copy:
-    src: init.lua
-    dest: "{{ ansible_facts['env']['LOCALAPPDATA'] }}\\nvim\\init.lua"
+    src: nvim/
+    dest: "{{ ansible_facts['env']['LOCALAPPDATA'] }}\\nvim\\"

@@ -5,6 +5,17 @@
     state: present
     path: "{{ homebrew_brew_bin }}"
 
+# ripgrep and fd drive LazyVim's grep and file pickers; lazygit is its git UI
+# (<leader>gg), a key LazyVim only maps when the binary exists.
+- name: Install LazyVim's command-line tools (macOS)
+  community.general.homebrew:
+    name:
+      - ripgrep
+      - fd
+      - lazygit
+    state: present
+    path: "{{ homebrew_brew_bin }}"
+
 - name: Install tree-sitter CLI (macOS)
   community.general.homebrew:
     name: tree-sitter
