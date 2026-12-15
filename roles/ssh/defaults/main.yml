@@ -1,0 +1,9 @@
+---
+ssh_identity_file: ~/.ssh/id_ed25519  ## Key offered to every SSH host the role writes
+ssh_hosts_file: ~/.config/workstation/ssh_hosts.yml  ## Private list of SSH hosts, kept outside the repository
+
+# Hosts to write when ssh_hosts_file does not exist. Empty, because host names
+# and login names are personal and this repository is not the place for them.
+# Each entry has an `alias` (what you type after `ssh`), a `hostname` (the
+# machine it reaches) and a `user` (the login name there).
+ssh_hosts: []

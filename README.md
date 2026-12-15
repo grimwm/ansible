@@ -59,7 +59,8 @@ config deployment:
 | `config` | Dotfile and shell drop-in deployment, no package management |
 
 `--tags config` is the useful one day to day: it pushes edited dotfiles
-(`tmux.conf`, the Neovim config, `base.zsh`, `kitty.conf`, git settings) without
+(`tmux.conf`, the Neovim config, `base.zsh`, `kitty.conf`, git settings, SSH
+hosts) without
 touching a package manager, so it's fast and needs no sudo.
 
 ```bash
@@ -85,6 +86,7 @@ you pass `dev_machine=true` (which is what `make provision-dev` does).
 | `homebrew` | | macOS only: installs Homebrew if missing and resolves the `brew` path for later roles (Apple Silicon or Intel). |
 | `zsh` | | Installs zsh on Linux. Creates `~/.zshrc.d/`, adds a sourcing loop to `~/.zshrc`, and deploys `base.zsh` (PATH additions, `ll`/`ltr` aliases, completion setup). |
 | `bash` | | Creates `~/.bashrc.d/`, adds a sourcing loop to `~/.bashrc`, sources `~/.bashrc` from `~/.bash_profile` for login shells, and deploys `base.sh` (a two-argument `cd` matching zsh's builtin). |
+| `ssh` | | Linux and macOS: writes the hosts listed in your private `~/.config/workstation/ssh_hosts.yml` to `~/.ssh/config.d/hosts.conf` and adds a marked block that includes that file at the top of `~/.ssh/config`, leaving the rest of the file alone. Does nothing until the list exists; see [SSH hosts](#ssh-hosts). |
 | `golang` | yes | Installs the Go toolchain: Homebrew on macOS, and elsewhere the `go.dev` release pinned by `golang_version` into `~/.local/go`, replaced when the installed version doesn't match. Sets `GOPATH` to `~/.local/share/go` and adds Go to PATH via shell drop-ins (Unix, which leave `GOROOT` unset) or `GOROOT` + user PATH (Windows). |
 | `rust` | yes | Installs Rust via `rustup`. Deploys a zsh drop-in (Unix) or adds `~/.cargo/bin` to the user PATH (Windows). |
 | `nvim` | yes | Installs Neovim — apt/dnf on Linux, Homebrew on macOS, winget on Windows — plus the tree-sitter CLI, ripgrep and fd on Linux and macOS (and lazygit on macOS). Where a Linux distribution's Neovim is older than LazyVim needs, the official release goes into `~/.local/nvim`. Deploys a [LazyVim](https://www.lazyvim.org) configuration to `~/.config/nvim` or `%LOCALAPPDATA%\nvim`; see [Neovim](#neovim). |
@@ -111,12 +113,37 @@ Run `make vars` for the current list. All of these can be overridden with
 | `git_user_name` | unset | Global git identity name. Not configured when unset. |
 | `git_user_email` | unset | Global git identity email. Not configured when unset. |
 | `golang_version` | `1.25.6` | Go toolchain version to install. |
+| `ssh_identity_file` | `~/.ssh/id_ed25519` | Key offered to every SSH host the role writes. |
+| `ssh_hosts_file` | `~/.config/workstation/ssh_hosts.yml` | Private list of SSH hosts, kept outside the repository. |
 | `wsl_default_distribution` | `Ubuntu` | WSL distro to install. A bare name tracks the newest stable LTS; pin (e.g. `Ubuntu-24.04`) for reproducibility. |
 
 Larger structures — the winget package list, the created Windows directories,
 the git alias list, and the `.wslconfig` resource limits — live in the
 corresponding `roles/*/defaults/main.yml` and are meant to be overridden there or
 via inventory vars.
+
+## SSH hosts
+
+Host names and login names are personal, so none are kept in this repository.
+List yours in `~/.config/workstation/ssh_hosts.yml` on each workstation, and
+copy that file to a new machine before provisioning it:
+
+```yaml
+- alias: web          # what you type after `ssh`
+  hostname: server.example.com
+  user: jdoe
+```
+
+The `ssh` role writes them to `~/.ssh/config.d/hosts.conf` and includes that
+file from a marked block at the top of `~/.ssh/config`. Both carry a comment
+saying they are managed and how to change them, because an edit made to either
+is undone by the next run. To change a host, edit the list and run:
+
+```bash
+make provision ARGS="--tags ssh"
+```
+
+Hosts you write by hand elsewhere in `~/.ssh/config` are left alone.
 
 ## Neovim
 
