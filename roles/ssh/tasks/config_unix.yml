@@ -89,5 +89,7 @@
           # in a checkout of that repository. Everything outside this block is
           # yours: Ansible leaves it alone.
           Include "{{ ansible_facts['env']['HOME'] }}/.ssh/config.d/hosts.conf"
+        # Keep a blank line between the block and whatever the user wrote below.
+        append_newline: true
         create: true
         mode: "0600"
