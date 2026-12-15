@@ -1,0 +1,93 @@
+---
+# The list is read on the machine running Ansible, which for the usual local
+# run is the workstation itself.
+- name: Look for a private list of SSH hosts
+  ansible.builtin.stat:
+    path: "{{ ssh_hosts_file | expanduser }}"
+  register: ssh_hosts_file_stat
+  delegate_to: localhost
+
+- name: Read the private list of SSH hosts
+  ansible.builtin.set_fact:
+    ssh_hosts: "{{ lookup('ansible.builtin.file', ssh_hosts_file | expanduser) | from_yaml }}"
+  when: ssh_hosts_file_stat.stat.exists
+
+- name: Say how to add SSH hosts
+  ansible.builtin.debug:
+    msg: >-
+      No SSH hosts to write. List them in {{ ssh_hosts_file }}
+      (see "SSH hosts" in README.md) and run the playbook again.
+  when: ssh_hosts | length == 0
+
+# The hosts live in a file of their own, which ~/.ssh/config includes, so this
+# role owns one whole file and never rewrites a Host block written by hand.
+# A list that exists but has been emptied still writes the file, so hosts
+# removed from the list are removed from the machine.
+- name: Write the SSH hosts and include them
+  when: ssh_hosts | length > 0 or ssh_hosts_file_stat.stat.exists
+  vars:
+    ssh_config_path: "{{ ansible_facts['env']['HOME'] }}/.ssh/config"
+    ssh_block_marker: "# {mark} ANSIBLE MANAGED - ssh hosts"
+  block:
+    - name: Ensure the SSH configuration directories exist
+      ansible.builtin.file:
+        path: "{{ ansible_facts['env']['HOME'] }}/{{ item }}"
+        state: directory
+        mode: "0700"
+      loop:
+        - .ssh
+        - .ssh/config.d
+
+    - name: Write the SSH hosts
+      ansible.builtin.template:
+        src: hosts.conf.j2
+        dest: "{{ ansible_facts['env']['HOME'] }}/.ssh/config.d/hosts.conf"
+        mode: "0600"
+        validate: ssh -G -F %s localhost
+
+    - name: Look for an existing SSH config
+      ansible.builtin.stat:
+        path: "{{ ssh_config_path }}"
+      register: ssh_config_stat
+
+    - name: Read the existing SSH config
+      ansible.builtin.slurp:
+        src: "{{ ssh_config_path }}"
+      register: ssh_config_read
+      when: ssh_config_stat.stat.exists
+
+    # An Include after a Host or Match line applies to that host only, so a
+    # block that has ended up below one is taken out and written again at the
+    # top. Other lines above it (comments, another Include) are no reason to
+    # move it.
+    - name: Remove an SSH hosts block that sits below a Host line
+      ansible.builtin.blockinfile:
+        path: "{{ ssh_config_path }}"
+        marker: "{{ ssh_block_marker }}"
+        state: absent
+      when: >-
+        (ssh_config_read.content | default('') | b64decode)
+        .split(ssh_block_marker | replace('{mark}', 'BEGIN'))[0]
+        is search('(?im)^[ \t]*(host|match)[ \t]')
+        and (ssh_block_marker | replace('{mark}', 'BEGIN'))
+        in (ssh_config_read.content | default('') | b64decode)
+
+    # The path is absolute because ssh reads a relative one from the real home
+    # directory, wherever the including file is. The comment travels with the
+    # Include so whoever opens the file sees where the hosts come from.
+    - name: Include the SSH hosts from ~/.ssh/config
+      ansible.builtin.blockinfile:
+        path: "{{ ssh_config_path }}"
+        marker: "{{ ssh_block_marker }}"
+        insertbefore: BOF
+        block: |
+          # This block and the file it includes are written by Ansible: the ssh
+          # role of https://github.com/grimwm/ansible. A change made to either
+          # is undone by the next provisioning run. To add or change a managed
+          # host, edit {{ ssh_hosts_file }} and run
+          #   make provision ARGS="--tags ssh"
+          # in a checkout of that repository. Everything outside this block is
+          # yours: Ansible leaves it alone.
+          Include "{{ ansible_facts['env']['HOME'] }}/.ssh/config.d/hosts.conf"
+        create: true
+        mode: "0600"

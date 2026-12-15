@@ -17,6 +17,9 @@
     - role: bash
       tags: [bash, shell]
 
+    - role: ssh
+      tags: [ssh]
+
     - role: golang
       when: dev_machine | default(false) | bool
       tags: [golang, dev]
