@@ -13,5 +13,5 @@
 Host {{ host.alias }}
     HostName {{ host.hostname }}
     User {{ host.user }}
-    IdentityFile {{ ssh_identity_file }}
+    IdentityFile "{{ ssh_identity_file }}"
 {% endfor %}

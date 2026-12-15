@@ -21,8 +21,13 @@
 
 # The hosts live in a file of their own, which ~/.ssh/config includes, so this
 # role owns one whole file and never rewrites a Host block written by hand.
+# A list that exists but has been emptied still writes the file, so hosts
+# removed from the list are removed from the machine.
 - name: Write the SSH hosts and include them
-  when: ssh_hosts | length > 0
+  when: ssh_hosts | length > 0 or ssh_hosts_file_stat.stat.exists
+  vars:
+    ssh_config_path: "{{ ansible_facts['env']['HOME'] }}/.ssh/config"
+    ssh_block_marker: "# {mark} ANSIBLE MANAGED - ssh hosts"
   block:
     - name: Ensure the SSH configuration directories exist
       ansible.builtin.file:
@@ -40,14 +45,40 @@
         mode: "0600"
         validate: ssh -G -F %s localhost
 
-    # At the top: an Include after a Host line applies to that host only. The
-    # path is absolute because ssh reads a relative one from the real home
+    - name: Look for an existing SSH config
+      ansible.builtin.stat:
+        path: "{{ ssh_config_path }}"
+      register: ssh_config_stat
+
+    - name: Read the existing SSH config
+      ansible.builtin.slurp:
+        src: "{{ ssh_config_path }}"
+      register: ssh_config_read
+      when: ssh_config_stat.stat.exists
+
+    # An Include after a Host or Match line applies to that host only, so a
+    # block that has ended up below one is taken out and written again at the
+    # top. Other lines above it (comments, another Include) are no reason to
+    # move it.
+    - name: Remove an SSH hosts block that sits below a Host line
+      ansible.builtin.blockinfile:
+        path: "{{ ssh_config_path }}"
+        marker: "{{ ssh_block_marker }}"
+        state: absent
+      when: >-
+        (ssh_config_read.content | default('') | b64decode)
+        .split(ssh_block_marker | replace('{mark}', 'BEGIN'))[0]
+        is search('(?im)^[ \t]*(host|match)[ \t]')
+        and (ssh_block_marker | replace('{mark}', 'BEGIN'))
+        in (ssh_config_read.content | default('') | b64decode)
+
+    # The path is absolute because ssh reads a relative one from the real home
     # directory, wherever the including file is. The comment travels with the
     # Include so whoever opens the file sees where the hosts come from.
     - name: Include the SSH hosts from ~/.ssh/config
       ansible.builtin.blockinfile:
-        path: "{{ ansible_facts['env']['HOME'] }}/.ssh/config"
-        marker: "# {mark} ANSIBLE MANAGED - ssh hosts"
+        path: "{{ ssh_config_path }}"
+        marker: "{{ ssh_block_marker }}"
         insertbefore: BOF
         block: |
           # This block and the file it includes are written by Ansible: the ssh
