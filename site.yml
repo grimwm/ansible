@@ -33,6 +33,11 @@
       when: dev_machine | default(false) | bool
       tags: [git, dev]
 
+    # Opt-in (-e ai_workstation_enabled=true / -e ai_workstation_cloudflared_ssh_tunnel=true): the
+    # dedicated AI tmux server helpers and a Cloudflare Tunnel for SSH.
+    - role: ai_workstation
+      tags: [ai-workstation, ai]
+
     - role: tmux
       tags: [tmux, terminal]
     - role: kitty

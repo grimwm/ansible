@@ -1,0 +1,14 @@
+---
+- name: Set up the AI workstation helpers
+  ansible.builtin.import_tasks: ai_tmux.yml
+  when:
+    - ai_workstation_enabled | bool
+    - ansible_facts["os_family"] != "Windows"
+  tags: [config]
+
+- name: Set up the Cloudflare Tunnel for SSH
+  ansible.builtin.import_tasks: cloudflared.yml
+  when:
+    - ai_workstation_cloudflared_ssh_tunnel | bool
+    - ansible_facts["system"] == "Linux"
+  tags: [install, config]

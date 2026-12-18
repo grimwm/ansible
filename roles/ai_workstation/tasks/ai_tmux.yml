@@ -1,0 +1,65 @@
+---
+- name: Ensure the helper directory exists
+  ansible.builtin.file:
+    path: "{{ ai_workstation_bin_dir | expanduser }}"
+    state: directory
+    mode: "0755"
+
+# The ensure helper is a template only so the start directory can be set with
+# ai_workstation_repo_dir; the script stays readable on the machine.
+- name: Deploy ai-tmux-ensure
+  ansible.builtin.template:
+    src: ai-tmux-ensure.j2
+    dest: "{{ ai_workstation_bin_dir | expanduser }}/ai-tmux-ensure"
+    mode: "0755"
+
+- name: Deploy ai-watch
+  ansible.builtin.copy:
+    src: ai-watch
+    dest: "{{ ai_workstation_bin_dir | expanduser }}/ai-watch"
+    mode: "0755"
+
+# A user service rather than a line in a shell rc file: lingering user services
+# start at boot, before anyone logs in, so agents can reconnect right after a
+# reboot. The helper only creates what is missing.
+- name: Restore the AI tmux server at boot
+  when: ansible_facts["system"] == "Linux" and ansible_facts["service_mgr"] == "systemd"
+  block:
+    - name: Ensure the systemd user unit directory exists
+      ansible.builtin.file:
+        path: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user"
+        state: directory
+        mode: "0755"
+
+    - name: Install the AI tmux restore service
+      ansible.builtin.template:
+        src: ai-tmux.service.j2
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/ai-tmux.service"
+        mode: "0644"
+      notify: Reload systemd user units
+
+    - name: Flush handlers so the new unit is known
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable the AI tmux restore service
+      ansible.builtin.systemd_service:
+        name: ai-tmux.service
+        scope: user
+        enabled: true
+      # In check mode the unit file is not written, so systemd cannot find it.
+      when: not ansible_check_mode
+
+    # Lingering keeps the user manager running with nobody logged in, so the
+    # AI tmux server comes back at boot rather than at the next login.
+    - name: Check whether lingering is enabled for this user
+      ansible.builtin.command: "loginctl show-user {{ ansible_facts['user_id'] }} --property=Linger"
+      register: ai_workstation_linger
+      changed_when: false
+      when: ai_workstation_enable_linger | bool
+
+    - name: Let user services start at boot and outlive logout
+      ansible.builtin.command: "loginctl enable-linger {{ ansible_facts['user_id'] }}"
+      changed_when: true
+      when:
+        - ai_workstation_enable_linger | bool
+        - ai_workstation_linger.stdout | trim != "Linger=yes"

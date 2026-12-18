@@ -1,0 +1,12 @@
+---
+- name: Reload systemd user units
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+    scope: user
+
+- name: Restart the Cloudflare SSH tunnel
+  ansible.builtin.systemd_service:
+    name: "{{ ai_workstation_cloudflared_ssh_service_name }}.service"
+    scope: user
+    state: restarted
+  when: ai_workstation_cloudflared_token_stat.stat.exists | default(false)

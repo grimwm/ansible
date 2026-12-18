@@ -1,0 +1,108 @@
+---
+- name: Work out the cloudflared download for this CPU
+  ansible.builtin.set_fact:
+    ai_workstation_cloudflared_asset: "{{ 'linux-arm64' if ansible_facts['architecture'] in ['aarch64', 'arm64'] else 'linux-amd64' }}"
+
+- name: Ensure the cloudflared install directory exists
+  ansible.builtin.file:
+    path: "{{ ai_workstation_cloudflared_install_dir | expanduser }}"
+    state: directory
+    mode: "0755"
+  tags: install
+
+- name: Check the installed cloudflared version
+  ansible.builtin.command: "{{ ai_workstation_cloudflared_install_dir | expanduser }}/cloudflared --version"
+  register: ai_workstation_cloudflared_installed
+  changed_when: false
+  failed_when: false
+  tags: install
+
+# Only downloaded when missing or a different version, so reruns are quiet and
+# offline reruns keep working.
+- name: Download cloudflared {{ ai_workstation_cloudflared_version }}
+  ansible.builtin.get_url:
+    url: >-
+      https://github.com/cloudflare/cloudflared/releases/download/{{ ai_workstation_cloudflared_version }}/cloudflared-{{ ai_workstation_cloudflared_asset }}
+    dest: "{{ ai_workstation_cloudflared_install_dir | expanduser }}/cloudflared"
+    checksum: "{{ ai_workstation_cloudflared_checksums[ai_workstation_cloudflared_asset] }}"
+    mode: "0755"
+  when:
+    - >-
+      ai_workstation_cloudflared_installed.rc != 0 or
+      (ai_workstation_cloudflared_version | string) not in ai_workstation_cloudflared_installed.stdout
+    # In check mode the install directory is not created, so there is nowhere
+    # to download to.
+    - not ansible_check_mode
+  tags: install
+
+- name: Ensure the tunnel token directory exists
+  ansible.builtin.file:
+    path: "{{ (ai_workstation_cloudflared_ssh_token_file | expanduser) | dirname }}"
+    state: directory
+    mode: "0700"
+
+- name: Write the tunnel token from ai_workstation_cloudflared_ssh_tunnel_token
+  ansible.builtin.copy:
+    content: "{{ ai_workstation_cloudflared_ssh_tunnel_token }}"
+    dest: "{{ ai_workstation_cloudflared_ssh_token_file | expanduser }}"
+    mode: "0600"
+  when: ai_workstation_cloudflared_ssh_tunnel_token | length > 0
+  no_log: true
+  notify: Restart the Cloudflare SSH tunnel
+
+- name: Check for the tunnel token file
+  ansible.builtin.stat:
+    path: "{{ ai_workstation_cloudflared_ssh_token_file | expanduser }}"
+  register: ai_workstation_cloudflared_token_stat
+
+- name: Ensure the systemd user unit directory exists
+  ansible.builtin.file:
+    path: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user"
+    state: directory
+    mode: "0755"
+
+- name: Install the Cloudflare SSH tunnel service
+  ansible.builtin.template:
+    src: cloudflared-ssh.service.j2
+    dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/{{ ai_workstation_cloudflared_ssh_service_name }}.service"
+    mode: "0644"
+  notify: Reload systemd user units
+
+- name: Flush handlers so the new unit is known
+  ansible.builtin.meta: flush_handlers
+
+# Without the token the service would only restart in a loop, so it is enabled
+# and started once the token file is there.
+- name: Enable and start the Cloudflare SSH tunnel service
+  ansible.builtin.systemd_service:
+    name: "{{ ai_workstation_cloudflared_ssh_service_name }}.service"
+    scope: user
+    enabled: true
+    state: started
+  when:
+    - ai_workstation_cloudflared_token_stat.stat.exists
+    # In check mode the unit file is not written, so systemd cannot find it.
+    - not ansible_check_mode
+
+- name: Say how to add the tunnel token
+  ansible.builtin.debug:
+    msg: >-
+      The tunnel service is installed but not started: {{ ai_workstation_cloudflared_ssh_token_file }}
+      does not exist yet. Save the tunnel token there (chmod 600) and run the
+      playbook again. See "AI workstation and remote SSH" in README.md.
+  when: not ai_workstation_cloudflared_token_stat.stat.exists
+
+# Lingering keeps the user manager running with nobody logged in, so the
+# tunnel and the AI tmux server come back at boot.
+- name: Check whether lingering is enabled for this user
+  ansible.builtin.command: "loginctl show-user {{ ansible_facts['user_id'] }} --property=Linger"
+  register: ai_workstation_cloudflared_linger
+  changed_when: false
+  when: ai_workstation_enable_linger | bool
+
+- name: Let user services start at boot and outlive logout
+  ansible.builtin.command: "loginctl enable-linger {{ ansible_facts['user_id'] }}"
+  changed_when: true
+  when:
+    - ai_workstation_enable_linger | bool
+    - ai_workstation_cloudflared_linger.stdout | trim != "Linger=yes"

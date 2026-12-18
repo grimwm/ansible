@@ -1,0 +1,16 @@
+# Managed by Ansible: the ai_workstation role of https://github.com/grimwm/ansible
+[Unit]
+Description=Cloudflare Tunnel for SSH access to this workstation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The token is read from a private file at start-up, so it never appears in
+# this unit, in the repository, or in the process list of a command line.
+ExecStart=/bin/bash -c 'exec "{{ ai_workstation_cloudflared_install_dir | expanduser }}/cloudflared" tunnel --no-autoupdate run --token "$(cat "{{ ai_workstation_cloudflared_ssh_token_file | expanduser }}")"'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

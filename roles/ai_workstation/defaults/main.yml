@@ -1,0 +1,43 @@
+---
+# Everything in this role is opt-in: a workstation that does not run AI agents
+# or a Cloudflare Tunnel should not gain services or downloads it never asked
+# for. Turn on what you need with -e, e.g.
+#   make provision ARGS="-e ai_workstation_enabled=true -e ai_workstation_cloudflared_ssh_tunnel=true"
+ai_workstation_enabled: false  ## Deploy the AI tmux helpers (ai-tmux-ensure, ai-watch) and restore the AI tmux server at boot
+ai_workstation_cloudflared_ssh_tunnel: false  ## Install cloudflared and run a Cloudflare Tunnel for SSH as a systemd user service (Linux)
+
+# Where the helper scripts go. ~/.local/bin is put on PATH by the bash and zsh
+# roles, so the helpers can be run by name.
+ai_workstation_bin_dir: ~/.local/bin
+
+# Start directory of the AI tmux windows. Left empty, ai-tmux-ensure uses
+# ~/Documents/Repositories.
+ai_workstation_repo_dir: ""  ## Start directory for the AI tmux windows (default ~/Documents/Repositories)
+
+# cloudflared is not in the Fedora or Debian repositories, so it is downloaded
+# from Cloudflare's GitHub releases and checked against the SHA-256 digest that
+# GitHub publishes for each release asset. Bump the version and every checksum
+# together.
+ai_workstation_cloudflared_version: "2026.12.2"  ## cloudflared release to install
+ai_workstation_cloudflared_install_dir: ~/.local/bin  ## Directory cloudflared is installed into
+ai_workstation_cloudflared_checksums:
+  linux-amd64: sha256:758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2
+  linux-arm64: sha256:4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947
+
+# Name of the systemd user service that runs the tunnel.
+ai_workstation_cloudflared_ssh_service_name: cloudflared-ssh  ## systemd user service name for the SSH tunnel
+
+# The tunnel token is a secret, so it is never kept in this repository or
+# written into the unit file. The unit reads it at start-up from this file,
+# which you create yourself (mode 0600). It can also be filled from a password
+# manager at run time; see "AI workstation and remote SSH" in README.md.
+ai_workstation_cloudflared_ssh_token_file: ~/.secrets/cloudflared-ssh.tok  ## File holding the Cloudflare Tunnel token (created by you, never committed)
+
+# Optional: the token itself, e.g. from a lookup. When set, the role writes it
+# to ai_workstation_cloudflared_ssh_token_file with mode 0600. Leave empty to manage the file
+# yourself.
+ai_workstation_cloudflared_ssh_tunnel_token: ""
+
+# Let the user's systemd services (the tunnel, the AI tmux restore) start at
+# boot and keep running after logout.
+ai_workstation_enable_linger: true  ## Enable lingering for this user so user services survive logout and start at boot
