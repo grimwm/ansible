@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Managed by Ansible: the ai_workstation role of https://github.com/grimwm/ansible
+# ai-watch: watch the dedicated AI tmux server (socket "ai") without disturbing it.
+#
+# Attaches read-only by default: keystrokes never reach the panes, while tmux
+# commands still work, so you can enter copy mode (prefix [ or prefix BSpace),
+# switch windows (prefix n / p / w) and detach (prefix d).
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: ai-watch [--rw] [session]
+
+Attach to the dedicated AI tmux server (tmux -L ai), read-only by default, so
+watching AI agents never types into their panes. The session is created first
+if it does not exist yet.
+
+Options:
+  --rw        attach with write access (interactive; keys reach the panes)
+  -h, --help  show this help
+
+Arguments:
+  session     tmux session to attach to (default: main)
+
+In read-only mode, tmux commands still work: prefix [ enters copy mode to
+scroll and search, prefix n/p/w switches windows, prefix d detaches.
+EOF
+}
+
+read_only=1
+session="main"
+session_set=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --rw) read_only=0 ;;
+    --) shift; break ;;
+    -*) echo "ai-watch: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    *)
+      if [ "$session_set" -eq 1 ]; then
+        echo "ai-watch: unexpected argument: $1" >&2; usage >&2; exit 2
+      fi
+      session="$1"; session_set=1 ;;
+  esac
+  shift
+done
+if [ "$#" -gt 0 ]; then
+  echo "ai-watch: unexpected argument: $1" >&2; usage >&2; exit 2
+fi
+
+# Creates the "main" session (claude, muse, shell windows) and applies the AI
+# server options only when the session is missing; otherwise leaves it alone.
+"$HOME/.local/bin/ai-tmux-ensure"
+
+if [ "$read_only" -eq 1 ]; then
+  exec tmux -L ai attach-session -r -t "$session"
+else
+  exec tmux -L ai attach-session -t "$session"
+fi

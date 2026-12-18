@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Managed by Ansible: the ai_workstation role of https://github.com/grimwm/ansible
+#
+# Make sure the dedicated AI tmux server (socket "ai") has its "main" session,
+# with one window each for Claude Code, Muse Code and a spare shell. It is a
+# separate server from your own default tmux, so AI agents never share sessions,
+# options or key bindings with you.
+#
+# Safe to run at any time: when the session already exists nothing is created,
+# and no keys are ever sent to a pane.
+set -euo pipefail
+
+SOCKET="ai"
+REPO_DIR="{% if ai_workstation_repo_dir | length > 0 %}{{ ai_workstation_repo_dir | expanduser }}{% else %}$HOME/Documents/Repositories{% endif %}"
+mkdir -p "$REPO_DIR"
+
+# -f /dev/null: do not load ~/.tmux.conf, which belongs to the human session.
+if ! tmux -L "$SOCKET" -f /dev/null has-session -t main 2>/dev/null; then
+  tmux -L "$SOCKET" -f /dev/null new-session -d -s main -n claude -c "$REPO_DIR"
+  tmux -L "$SOCKET" -f /dev/null new-window -t main: -n muse -c "$REPO_DIR"
+  tmux -L "$SOCKET" -f /dev/null new-window -t main: -n shell -c "$REPO_DIR"
+  tmux -L "$SOCKET" -f /dev/null select-window -t main:claude
+fi
+
+# Size each window to the largest attached client rather than the most recent
+# one, so a small terminal that attaches to watch does not shrink the panes of
+# the larger terminals already attached.
+tmux -L "$SOCKET" set-option -g window-size largest

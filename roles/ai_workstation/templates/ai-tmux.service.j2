@@ -1,0 +1,14 @@
+# Managed by Ansible: the ai_workstation role of https://github.com/grimwm/ansible
+[Unit]
+Description=Create the dedicated AI tmux server if it is not running
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+{% if ai_workstation_repo_dir | length > 0 %}
+Environment=AI_TMUX_REPO_DIR={{ ai_workstation_repo_dir | expanduser }}
+{% endif %}
+ExecStart={{ ai_workstation_bin_dir | expanduser }}/ai-tmux-ensure
+
+[Install]
+WantedBy=default.target

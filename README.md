@@ -53,6 +53,7 @@ config deployment:
 | --- | --- |
 | `shell` | `zsh`, `bash` |
 | `terminal` | `tmux`, `kitty`, `iterm2` |
+| `ai-workstation`, `ai` | `ai_workstation` |
 | `dev` | `golang`, `rust`, `nvim`, `git`, `windows-dev` |
 | `windows` | `wsl2`, `windows-dev` |
 | `install` | Package installation and toolchain downloads, no config |
@@ -92,6 +93,7 @@ you pass `dev_machine=true` (which is what `make provision-dev` does).
 | `nvim` | yes | Installs Neovim — apt/dnf on Linux, Homebrew on macOS, winget on Windows — plus the tree-sitter CLI, ripgrep and fd on Linux and macOS (and lazygit on macOS). Where a Linux distribution's Neovim is older than LazyVim needs, the official release goes into `~/.local/nvim`. Deploys a [LazyVim](https://www.lazyvim.org) configuration to `~/.config/nvim` or `%LOCALAPPDATA%\nvim`; see [Neovim](#neovim). |
 | `git` | yes | Sets global git config on Unix: identity (only if `git_user_name`/`git_user_email` are set), aliases (`st`, `ci`, `co`, `br`, `amend`, `unstage`, `last`), `init.defaultBranch=main`, merge-on-pull, colored output, and prune-on-fetch. Deploys a git-aware prompt to `~/.zshrc.d/` and `~/.bashrc.d/`. |
 | `tmux` | | Installs tmux — apt/dnf on Linux, Homebrew on macOS, MSYS2 via winget on Windows — and deploys `tmux.conf`. On Linux with systemd it also adds a drop-in for every `tmux-spawn-*.scope`: a pane survives an OOM kill of one of its processes, and a pane is capped at 75% of RAM. |
+| `ai_workstation` | | Opt-in. With `ai_workstation_enabled=true`, deploys `ai-tmux-ensure` and `ai-watch` for a dedicated AI tmux server and restores it at boot. With `ai_workstation_cloudflared_ssh_tunnel=true`, installs `cloudflared` and a systemd user service that keeps a Cloudflare Tunnel for SSH connected. See [AI workstation and remote SSH](#ai-workstation-and-remote-ssh). |
 | `kitty` | | Installs the kitty terminal on Linux and macOS and deploys `~/.config/kitty/kitty.conf`. |
 | `iterm2` | | macOS only: installs iTerm2 via Homebrew Cask. |
 | `wsl2` | | Windows only: enables the WSL and Virtual Machine Platform features (rebooting if needed), updates the WSL kernel, sets WSL 2 as the default, installs and defaults `wsl_default_distribution`, and writes `~/.wslconfig`. |
@@ -115,12 +117,129 @@ Run `make vars` for the current list. All of these can be overridden with
 | `golang_version` | `1.25.6` | Go toolchain version to install. |
 | `ssh_identity_file` | `~/.ssh/id_ed25519` | Key offered to every SSH host the role writes. |
 | `ssh_hosts_file` | `~/.config/workstation/ssh_hosts.yml` | Private list of SSH hosts, kept outside the repository. |
+| `ai_workstation_enabled` | `false` | Deploy the AI tmux helpers and restore the AI tmux server at boot. |
+| `ai_workstation_cloudflared_ssh_tunnel` | `false` | Install `cloudflared` and run a Cloudflare Tunnel for SSH (Linux). |
+| `ai_workstation_cloudflared_ssh_token_file` | `~/.secrets/cloudflared-ssh.tok` | File holding the tunnel token, created by you and never committed. |
 | `wsl_default_distribution` | `Ubuntu` | WSL distro to install. A bare name tracks the newest stable LTS; pin (e.g. `Ubuntu-24.04`) for reproducibility. |
 
 Larger structures — the winget package list, the created Windows directories,
 the git alias list, and the `.wslconfig` resource limits — live in the
 corresponding `roles/*/defaults/main.yml` and are meant to be overridden there or
 via inventory vars.
+
+## AI workstation and remote SSH
+
+The `ai_workstation` role sets up a Linux workstation so AI coding agents can
+work on it over SSH without getting in the way of the person who owns it. Both
+parts are opt-in, so a normal `make provision` changes nothing here:
+
+```bash
+# Dedicated AI tmux server helpers (ai-tmux-ensure, ai-watch), restored at boot
+make provision ARGS="-e ai_workstation_enabled=true --tags ai-workstation"
+
+# cloudflared plus a systemd user service that keeps an SSH tunnel connected
+make provision ARGS="-e ai_workstation_cloudflared_ssh_tunnel=true --tags ai-workstation"
+```
+
+The helpers need `tmux` 3.2 or newer, which the `tmux` role installs. The AI
+agent CLIs (for example Claude Code or Muse Code) and `gh` are installed and
+signed in by you; the role does not manage them.
+
+### What it deploys
+
+| Path | What it is |
+| --- | --- |
+| `~/.local/bin/ai-tmux-ensure` | Creates the `main` session on the separate tmux server `tmux -L ai` if it is missing, with windows `claude`, `muse` and `shell` started in `~/Documents/Repositories`. Sets `window-size largest`. Safe to run any time: it never sends keys to a pane. |
+| `~/.local/bin/ai-watch` | Attaches to that server **read-only**, for watching agents without typing into them. |
+| `~/.config/systemd/user/ai-tmux.service` | Runs `ai-tmux-ensure` once at boot (Linux with systemd). |
+| `~/.local/bin/cloudflared` | Cloudflare's tunnel client, pinned by `ai_workstation_cloudflared_version` and checked against its SHA-256 digest. An existing install of the same version is left alone. |
+| `~/.config/systemd/user/cloudflared-ssh.service` | Runs `cloudflared tunnel run` with the token read from a private file. Enabled and started only once that file exists. |
+
+Lingering is enabled for your user (`loginctl enable-linger`), so these user
+services start at boot and keep running after you log out.
+
+### Dedicated AI tmux server
+
+AI agents run in `tmux -L ai`, a tmux server of its own that does not load
+`~/.tmux.conf`. Your own tmux sessions, options and prefix key stay separate.
+
+```bash
+ai-tmux-ensure                 # create the AI session if it is missing
+tmux -L ai attach -t main      # attach interactively
+ai-watch                       # attach read-only (default session: main)
+ai-watch other-session         # read-only, another session
+ai-watch --rw                  # attach with write access, same as a normal attach
+```
+
+In read-only mode keystrokes never reach the panes, but tmux commands still
+work: the prefix followed by `[` enters copy mode to scroll and search, the
+prefix with `n`, `p` or `w` switches windows, and the prefix with `d` detaches.
+`ai-watch --help` prints this.
+
+`window-size largest` keeps a window at the size of the largest attached
+terminal, so a small terminal watching alongside a larger one does not shrink
+it. If the small terminal is the only one attached, it still sets the size;
+watch from a terminal at least as large as the agents need, or detach when done.
+
+### Worktrees for agents
+
+Agents should not edit the checkout you use yourself. Each piece of agent work
+gets its own `git worktree` on its own branch, and the worktree is removed
+after the branch is merged:
+
+```bash
+cd ~/Documents/Repositories/<repo>
+git fetch origin
+git worktree add /tmp/wt-<repo>-<topic> -b <branch> origin/main
+# ... work, commit and push from /tmp/wt-<repo>-<topic> ...
+git worktree remove /tmp/wt-<repo>-<topic>
+```
+
+### Remote SSH through Cloudflare Tunnel and Access
+
+The workstation runs a Cloudflare Tunnel, so it needs no open inbound port. In
+the Cloudflare dashboard, create a tunnel, add a public hostname such as
+`ssh.example.com` that points to the service `ssh://localhost:22`, and protect
+that hostname with a Zero Trust Access application. Put the tunnel's token in
+the token file on the workstation, readable only by you:
+
+```bash
+mkdir -p ~/.secrets && chmod 700 ~/.secrets
+install -m 600 /dev/null ~/.secrets/cloudflared-ssh.tok
+nano ~/.secrets/cloudflared-ssh.tok     # paste the tunnel token
+make provision ARGS="-e ai_workstation_cloudflared_ssh_tunnel=true --tags ai-workstation"
+systemctl --user status cloudflared-ssh.service
+```
+
+The token is a secret: it is never stored in this repository or written into
+the unit file. Instead of editing the file by hand, you can pass the token at
+run time from a password manager, for example with the 1Password CLI:
+
+```bash
+make provision ARGS="-e ai_workstation_cloudflared_ssh_tunnel=true \
+  -e ai_workstation_cloudflared_ssh_tunnel_token=\"$(op read 'op://<vault>/<item>/credential')\""
+```
+
+The task that writes the token file hides its value from the log.
+
+On the **client** machine (the one connecting in), install `cloudflared` and
+add this to `~/.ssh/config`:
+
+```
+Host workstation
+    HostName ssh.example.com
+    User <user>
+    ProxyCommand cloudflared access ssh --hostname %h
+```
+
+Then `ssh workstation` opens a browser login for Access the first time. For an
+unattended agent, create an Access service token and let `cloudflared` read it
+from the environment variables `TUNNEL_SERVICE_TOKEN_ID` and
+`TUNNEL_SERVICE_TOKEN_SECRET`, which keeps it out of the SSH config and off the
+command line.
+
+Once connected, an agent runs `ai-tmux-ensure` and works inside
+`tmux -L ai`, in its own worktree. You can watch with `ai-watch`.
 
 ## SSH hosts
 
