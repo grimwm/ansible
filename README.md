@@ -93,7 +93,7 @@ you pass `dev_machine=true` (which is what `make provision-dev` does).
 | `nvim` | yes | Installs Neovim — apt/dnf on Linux, Homebrew on macOS, winget on Windows — plus the tree-sitter CLI, ripgrep and fd on Linux and macOS (and lazygit on macOS). Where a Linux distribution's Neovim is older than LazyVim needs, the official release goes into `~/.local/nvim`. Deploys a [LazyVim](https://www.lazyvim.org) configuration to `~/.config/nvim` or `%LOCALAPPDATA%\nvim`; see [Neovim](#neovim). |
 | `git` | yes | Sets global git config on Unix: identity (only if `git_user_name`/`git_user_email` are set), aliases (`st`, `ci`, `co`, `br`, `amend`, `unstage`, `last`), `init.defaultBranch=main`, merge-on-pull, colored output, and prune-on-fetch. Deploys a git-aware prompt to `~/.zshrc.d/` and `~/.bashrc.d/`. |
 | `tmux` | | Installs tmux — apt/dnf on Linux, Homebrew on macOS, MSYS2 via winget on Windows — and deploys `tmux.conf`. On Linux with systemd it also adds a drop-in for every `tmux-spawn-*.scope`: a pane survives an OOM kill of one of its processes, and a pane is capped at 75% of RAM. |
-| `ai_workstation` | | Opt-in. With `ai_workstation_enabled=true`, deploys `ai-tmux-ensure`, `ai-watch`, `ai-log` and `~/.config/tmux/ai.conf` for a dedicated AI tmux server, logs its panes to files and restores it at boot. With `ai_workstation_cloudflared_ssh_tunnel=true`, installs `cloudflared` and a systemd user service that keeps a Cloudflare Tunnel for SSH connected. See [AI workstation and remote SSH](#ai-workstation-and-remote-ssh). |
+| `ai_workstation` | | Opt-in. With `ai_workstation_enabled=true`, deploys `ai-tmux-ensure`, `ai-watch` (with `ai-watch-relay`), `ai-log` and `~/.config/tmux/ai.conf` for a dedicated AI tmux server, logs its panes to files and restores it at boot. With `ai_workstation_cloudflared_ssh_tunnel=true`, installs `cloudflared` and a systemd user service that keeps a Cloudflare Tunnel for SSH connected. See [AI workstation and remote SSH](#ai-workstation-and-remote-ssh). |
 | `kitty` | | Installs the kitty terminal on Linux and macOS and deploys `~/.config/kitty/kitty.conf`. |
 | `iterm2` | | macOS only: installs iTerm2 via Homebrew Cask. |
 | `wsl2` | | Windows only: enables the WSL and Virtual Machine Platform features (rebooting if needed), updates the WSL kernel, sets WSL 2 as the default, installs and defaults `wsl_default_distribution`, and writes `~/.wslconfig`. |
@@ -153,6 +153,7 @@ signed in by you; the role does not manage them.
 | `~/.config/tmux/ai.conf` | Configuration of the AI tmux server only: prefix `C-s`, windows and panes numbered from 1, prefix `BSpace` for copy mode, mouse on, 50000 lines of scrollback. |
 | `~/.local/bin/ai-tmux-ensure` | Creates the `main` session on the separate tmux server `tmux -L ai` if it is missing, with windows `claude`, `muse` and `shell` started in `~/Documents/Repositories`. Starts the server with `ai.conf`, or loads it into a server that is already running. Sets `window-size largest` and starts the pane logs. Safe to run any time: it never sends keys to a pane. |
 | `~/.local/bin/ai-watch` | Opens a watch-only view of that server: a linked session with a keystroke guard, so nothing you type, paste or click reaches a pane. `ai-watch --rw` is the normal, writable attach. |
+| `~/.local/bin/ai-watch-relay` | Part of `ai-watch`'s keystroke guard, not run by hand: it passes your terminal's input to the watching tmux client and drops every bracketed paste on the way. Needs `python3`. |
 | `~/.local/bin/ai-log` | Opens the saved output of the `claude`, `muse` or `shell` window in `less`. |
 | `~/.config/systemd/user/ai-tmux.service` | Runs `ai-tmux-ensure` once at boot (Linux with systemd). |
 | `~/.local/bin/cloudflared` | Cloudflare's tunnel client, pinned by `ai_workstation_cloudflared_version` and checked against its SHA-256 digest. An existing install of the same version is left alone. |
@@ -194,8 +195,8 @@ view of anyone attached to `main`. It starts on the `claude` window, shows
 
 A watch session has a **keystroke guard**. It uses its own key table in place
 of tmux's normal one, in which every key and mouse event does nothing, so
-typed text, Enter, a paste and a middle click are swallowed instead of
-reaching the agent. Only these do anything:
+typed text, Enter and a middle click are swallowed instead of reaching the
+agent. Only these do anything:
 
 | Keys | What they do |
 | --- | --- |
@@ -213,8 +214,23 @@ The rest of tmux's prefix keys (paste, the command prompt, new, split and kill,
 switching session) are not available while watching. `ai-watch --help` prints
 this list.
 
+A paste needs a guard of its own, because tmux hands a bracketed paste (the
+form terminals use, wrapped in the markers `ESC[200~` and `ESC[201~`) to the
+pane before it looks at any key table. So the watching tmux client runs behind
+`ai-watch-relay`, which removes every bracketed paste from your terminal's
+input before tmux reads it: both markers and all the text between them, also
+when they arrive in pieces, in copy mode or with the window menu open. If the
+end marker never arrives, input is dropped until the terminal has been silent
+for a second, and never passed on late. On top of that `ai-watch` does not
+turn bracketed paste on for the watching terminal, so a paste normally arrives
+as plain keys, which the key table swallows. Selecting text with the mouse
+copies it; nothing in a watch session can paste it back. Without `python3`,
+which the relay needs, `ai-watch` refuses to watch rather than watch
+unguarded.
+
 **`ai-watch --rw` is the only mode in which typing reaches the panes.** It is
-the plain interactive attach to `main`, with the full set of tmux keys.
+the plain interactive attach to `main`, with the full set of tmux keys and no
+relay.
 
 Three things to know:
 

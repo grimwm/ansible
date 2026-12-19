@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for the AI tmux helpers: ai-tmux-ensure, ai-watch, ai-log and ai.conf.
+"""Tests for the AI tmux helpers: ai-tmux-ensure, ai-watch, ai-watch-relay,
+ai-log and ai.conf.
 
 Everything runs on a throwaway tmux server (tmux -L aitest-<pid>) with a
 throwaway HOME, using the scripts and the ai.conf of this repository. The
@@ -16,8 +17,11 @@ Needs tmux 3.2 or newer and python3; no other packages.
 """
 
 import fcntl
+import importlib.machinery
+import importlib.util
 import os
 import pty
+import random
 import re
 import select
 import shutil
@@ -44,6 +48,8 @@ LEFT_CLICK = b"\x1b[<0;10;5M\x1b[<0;10;5m"
 DRAG = b"\x1b[<0;5;5M\x1b[<32;9;5M\x1b[<32;14;5M"
 DRAG_END = b"\x1b[<0;14;5m"
 BRACKETED_PASTE_ON = b"\x1b[?2004h"
+PASTE_START = b"\x1b[200~"
+PASTE_END = b"\x1b[201~"
 
 failures = []
 checks = 0
@@ -79,7 +85,7 @@ class Env:
         for path in (self.bin, self.sinks):
             os.makedirs(path)
         self.conf = os.path.join(ROLE, "templates", "ai.conf.j2")
-        for name in ("ai-watch", "ai-log"):
+        for name in ("ai-watch", "ai-watch-relay", "ai-log"):
             shutil.copy(os.path.join(ROLE, "files", name), self.bin)
             os.chmod(os.path.join(self.bin, name), 0o755)
         self.render_ensure()
@@ -165,12 +171,11 @@ class Terminal:
     def __init__(self, env, argv, rows=30, cols=100):
         self.output = b""
         self.status = None
+        size = struct.pack("HHHH", rows, cols, 0, 0)
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, size)
             os.execvpe(argv[0], argv, env.env)
-        fcntl.ioctl(self.fd, termios.TIOCSWINSZ,
-                    struct.pack("HHHH", rows, cols, 0, 0))
-        os.kill(self.pid, signal.SIGWINCH)
 
     def read(self, seconds=0.2):
         end = time.time() + seconds
@@ -184,6 +189,16 @@ class Terminal:
                 if not data:
                     return
                 self.output += data
+
+    def resize(self, rows, cols):
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, cols, 0, 0))
+        os.kill(self.pid, signal.SIGWINCH)
+
+    def modes(self):
+        """Input and local mode flags of the terminal."""
+        attrs = termios.tcgetattr(self.fd)
+        return attrs[0], attrs[3]
 
     def keys(self, data, pause=0.25):
         """Send bytes in one write, as a paste or a key sequence arrives."""
@@ -397,8 +412,8 @@ def test_watch_keystrokes(env, watcher, session):
     nothing_reached(env, "a line arriving in one burst")
     watcher.keys(b"line one\rline two\rline three\r" * 20)
     nothing_reached(env, "a multi-line paste arriving as keys")
-    watcher.type(b"\x03\x04\x1a\x1b\x7f\t")
-    nothing_reached(env, "C-c, C-d, C-z, Escape, Backspace, Tab")
+    watcher.type(b"\x03\x04\x1a\x1b\x7f\t\x11\x1c")
+    nothing_reached(env, "C-c, C-d, C-z, Escape, Backspace, Tab, C-q, C-\\")
     watcher.type(b"\x1b[A\x1b[B\x1bOP\x1b[15~\x1b[5~\x1bx\x02\x02")
     nothing_reached(env, "arrows, function keys, PageUp, Alt-x, C-b")
 
@@ -430,6 +445,170 @@ def test_watch_keystrokes(env, watcher, session):
     check(env.fmt("=" + session + ":", "#{session_attached}") == "1"
           and env.tmux("list-clients", "-F", "#{client_session}") == session,
           "and the watcher stays in its watch session")
+
+
+def test_relay_filter(env):
+    print("ai-watch-relay: the paste filter")
+    path = os.path.join(env.bin, "ai-watch-relay")
+    loader = importlib.machinery.SourceFileLoader("ai_watch_relay", path)
+    spec = importlib.util.spec_from_loader("ai_watch_relay", loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    loader.exec_module(module)
+
+    def run(pieces):
+        paste = module.PasteFilter()
+        return b"".join(paste.feed(piece) for piece in pieces)
+
+    check(run([b"abc\x13n\x11\x1b[A\x1b[<64;10;5M\x1bOP\r"])
+          == b"abc\x13n\x11\x1b[A\x1b[<64;10;5M\x1bOP\r",
+          "keys, C-s, C-q, escape sequences and mouse reports pass unchanged")
+    check(run([b"a" + PASTE_START + b"SECRET\r" + PASTE_END + b"b"]) == b"ab",
+          "a paste is dropped with both markers")
+    check(run([b"a", PASTE_START, b"SEC", b"RET\r", PASTE_END[:3], PASTE_END[3:], b"b"])
+          == b"ab", "a paste split across reads is dropped")
+    out = run([b"\x1b[2", b"00~SECRET\r\x1b[20", b"1~b"])
+    check(out == b"\x1b[2b", "a start marker split across reads is caught (got %r)" % out)
+    out = run([b"\x1b[2" + PASTE_START + b"x" + PASTE_END + b"00~SECRET\r" + PASTE_END])
+    check(PASTE_START not in out and b"SECRET" not in out,
+          "a marker cannot be put together around a dropped paste (got %r)" % out)
+    check(run([PASTE_START + b"never ends", b"more", b"\x13d"]) == b"",
+          "without an end marker everything is dropped")
+    paste = module.PasteFilter()
+    paste.feed(PASTE_START + b"never ends")
+    paste.abandon_paste()
+    check(paste.feed(b"\x13d") == b"\x13d", "until the paste is abandoned")
+
+    # Any input, cut anywhere: the start marker never comes out, and without
+    # pastes in the input nothing is changed.
+    rng = random.Random(20260101)
+    parts = [PASTE_START, PASTE_END, b"\x1b", b"\x1b[2", b"\x1b[20", b"00~", b"0~",
+             b"~", b"[200~", b"SECRET\r", b"x", b"\x13n", b"\x1b[A", b"1~", b"\x1b[201"]
+    leaked = changed = 0
+    for _ in range(3000):
+        stream = b"".join(rng.choice(parts) for _ in range(rng.randint(1, 12)))
+        cuts = sorted(rng.randint(0, len(stream)) for _ in range(rng.randint(0, 6)))
+        pieces = [stream[a:b] for a, b in zip([0] + cuts, cuts + [len(stream)])]
+        out = run(pieces)
+        if PASTE_START in out:
+            leaked += 1
+        if PASTE_START not in stream and out != stream and not any(
+                PASTE_START in stream[:n] for n in range(len(stream))):
+            changed += 1
+    check(leaked == 0, "3000 random streams: the start marker never comes out")
+    check(changed == 0, "and input without a start marker is passed unchanged")
+
+    print("ai-watch-relay: terminal handling")
+    relay = [sys.executable, path]
+    term = Terminal(env, relay + ["sh", "-c", "exit 7"])
+    check(term.exited() and os.WEXITSTATUS(term.status) == 7,
+          "the exit status is the command's")
+    term.close()
+
+    term = Terminal(env, relay + ["sh", "-c",
+                                  "stty size; read a; stty size; stty -a; read b; exit 3"])
+    check(wait_for(lambda: term.read(0.1) or b"30 100" in term.output),
+          "the command sees the terminal's size")
+    iflag, lflag = term.modes()
+    check(not iflag & termios.IXON and not lflag & (termios.ICANON | termios.ECHO | termios.ISIG),
+          "the real terminal is raw while the relay runs (no flow control on C-s)")
+    term.resize(41, 123)
+    term.keys(b"\r", 0.5)
+    check(wait_for(lambda: term.read(0.1) or b"41 123" in term.output),
+          "a change of size is forwarded")
+    term.keys(b"\r", 0.3)
+    check(term.exited() and os.WEXITSTATUS(term.status) == 3, "the command ends")
+    iflag, lflag = term.modes()
+    check(iflag & termios.IXON and lflag & termios.ICANON and lflag & termios.ECHO
+          and lflag & termios.ISIG, "the terminal's modes are restored on exit")
+    term.close()
+
+    sink = os.path.join(env.root, "relay-sink")
+    term = Terminal(env, relay + ["sh", "-c", "stty raw -echo; exec cat > %s" % sink])
+    term.read(0.5)
+    term.keys(b"a\x13b\x11c" + PASTE_START + b"SECRET" + PASTE_END + b"d\x1b[A")
+    check(wait_for(lambda: os.path.exists(sink)
+                   and open(sink, "rb").read() == b"a\x13b\x11cd\x1b[A"),
+          "through a real terminal: C-s and C-q arrive, the paste does not")
+    term.close()
+
+
+def test_watch_paste(env, watcher, session):
+    print("ai-watch: bracketed paste sent by the terminal all the same")
+    pane = "=main:=claude"
+
+    def current():
+        return env.fmt("=" + session + ":", "#{window_name}")
+
+    watcher.keys(PASTE_START + b"BRACKETED-PASTE-TEXT\r" + PASTE_END)
+    nothing_reached(env, "a bracketed paste in one write")
+    watcher.keys(PASTE_START + b"BRACKETED", 0.1)
+    watcher.keys(b"-PASTE-IN-PIECES\rsecond line\r", 0.1)
+    watcher.keys(PASTE_END[:2], 0.1)
+    watcher.keys(PASTE_END[2:])
+    nothing_reached(env, "a bracketed paste split across writes")
+    watcher.keys(PASTE_START[:3], 0.3)
+    watcher.keys(PASTE_START[3:] + b"SPLIT-START-MARKER\r", 0.3)
+    watcher.keys(PASTE_END[:4], 0.3)
+    watcher.keys(PASTE_END[4:])
+    nothing_reached(env, "a paste whose markers are split across writes")
+    watcher.type(PASTE_START + b"ONE-BYTE-AT-A-TIME\r" + PASTE_END)
+    nothing_reached(env, "a paste arriving one byte at a time")
+    watcher.keys(b"\x1b[2" + PASTE_START + b"x" + PASTE_END + b"00~AROUND-A-PASTE\r" + PASTE_END)
+    nothing_reached(env, "a start marker put together around a paste")
+    watcher.keys((PASTE_START + b"MANY\r" + PASTE_END) * 50)
+    nothing_reached(env, "fifty pastes in a row")
+    env.tmux("set-buffer", "FROM-THE-PASTE-BUFFER")
+    watcher.keys(MIDDLE_CLICK)
+    watcher.keys(PASTE_START + b"AFTER-MIDDLE-CLICK\r" + PASTE_END + MIDDLE_CLICK)
+    nothing_reached(env, "middle click before and after a paste")
+    check(current() == "claude" and env.fmt(pane, "#{pane_in_mode}") == "0",
+          "the pastes moved nothing")
+
+    # A paste that never ends: dropped, and after a silence keys work again.
+    watcher.keys(PASTE_START + b"NO-END-MARKER\r", 0.2)
+    watcher.keys(PREFIX + b"n", 0.2)
+    check(current() == "claude", "without an end marker, what follows is dropped too")
+    time.sleep(1.3)
+    watcher.keys(PREFIX + b"n")
+    check(wait_for(lambda: current() == "muse"),
+          "after a second of silence the keys work again")
+    watcher.keys(PREFIX + b"p")
+    wait_for(lambda: current() == "claude")
+    nothing_reached(env, "a paste without an end marker")
+
+    # In copy mode.
+    for mode_keys in ("emacs", "vi"):
+        env.tmux("set-option", "-gw", "mode-keys", mode_keys)
+        watcher.keys(PREFIX + b"\x7f")
+        wait_for(lambda: env.fmt(pane, "#{pane_in_mode}") == "1")
+        watcher.keys(b"\x1b[5~")
+        position = env.fmt(pane, "#{scroll_position}")
+        watcher.keys(PASTE_START + b"q\rPASTE-IN-COPY-MODE\r" + PASTE_END)
+        watcher.keys(MIDDLE_CLICK)
+        check(env.fmt(pane, "#{pane_in_mode}") == "1"
+              and env.fmt(pane, "#{scroll_position}") == position,
+              "%s: a paste in copy mode does nothing, not even leave it" % mode_keys)
+        watcher.keys(b"q")
+        check(wait_for(lambda: env.fmt(pane, "#{pane_in_mode}") == "0"),
+              "%s: and copy mode still obeys q" % mode_keys)
+        nothing_reached(env, "%s: a paste in copy mode" % mode_keys)
+
+    # In the window menu: "2" would pick window 2 if the paste were keys.
+    watcher.keys(PREFIX + b"w", 0.6)
+    watcher.keys(PASTE_START + b"2\rPASTE-IN-THE-MENU\r" + PASTE_END, 0.4)
+    check(current() == "claude", "a paste in the window menu picks nothing")
+    # A click beside the menu closes it. (Not Escape: this test's terminal
+    # does not answer tmux's queries, and tmux then waits a second for the
+    # rest of an escape sequence, which would take the prefix with it.)
+    watcher.keys(MIDDLE_CLICK, 0.3)
+    check(current() == "claude", "nor does a middle click")
+    watcher.keys(PREFIX + b"w", 0.6)
+    watcher.keys(b"2", 0.3)
+    check(wait_for(lambda: current() == "muse"), "and the menu still works after it")
+    watcher.keys(PREFIX + b"1")
+    wait_for(lambda: current() == "claude")
+    nothing_reached(env, "a paste in the window menu")
 
 
 def test_watch_windows(env, watcher, session):
@@ -522,6 +701,9 @@ def test_watch_detach(env, watcher, session):
     watcher.keys(b"\x1b[5~")
     watcher.keys(PREFIX + b"d")
     check(watcher.exited(), "prefix d ends ai-watch")
+    iflag, lflag = watcher.modes()
+    check(iflag & termios.IXON and lflag & termios.ICANON and lflag & termios.ECHO,
+          "the terminal's modes are restored after the watch")
     check(wait_for(lambda: session not in sessions(env)),
           "the watch session is removed")
     check(sessions(env) == ["main"], "only main is left (got %s)" % sessions(env))
@@ -658,9 +840,14 @@ def main():
         test_ensure_and_conf(env)
         test_logs(env)
         env.start_sinks()
+        test_relay_filter(env)
         watcher, session, attached = start_watcher(env)
+        iflag, _ = watcher.modes()
+        check(not iflag & termios.IXON,
+              "the watcher's terminal is raw, so C-s is the prefix, not flow control")
         check(attached, "ai-watch attaches to its own session %s" % session)
         test_watch_keystrokes(env, watcher, session)
+        test_watch_paste(env, watcher, session)
         test_watch_windows(env, watcher, session)
         test_watch_copy_mode(env, watcher, session)
         test_watch_detach(env, watcher, session)

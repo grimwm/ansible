@@ -28,13 +28,16 @@
     dest: "{{ ai_workstation_bin_dir | expanduser }}/ai-tmux-ensure"
     mode: "0755"
 
-- name: Deploy ai-watch and ai-log
+# ai-watch-relay is part of ai-watch's keystroke guard: it needs python3,
+# which Ansible needs on the machine anyway.
+- name: Deploy ai-watch, ai-watch-relay and ai-log
   ansible.builtin.copy:
     src: "{{ item }}"
     dest: "{{ ai_workstation_bin_dir | expanduser }}/{{ item }}"
     mode: "0755"
   loop:
     - ai-watch
+    - ai-watch-relay
     - ai-log
 
 # A user service rather than a line in a shell rc file: lingering user services

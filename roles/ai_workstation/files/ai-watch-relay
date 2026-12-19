@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+# Managed by Ansible: the ai_workstation role of https://github.com/grimwm/ansible
+"""ai-watch-relay: run a command on a terminal of its own and pass the real
+terminal's input on to it, without bracketed pastes.
+
+Usage: ai-watch-relay command [argument ...]
+
+ai-watch runs its tmux client through this. tmux hands a bracketed paste
+(ESC [ 2 0 0 ~ ... ESC [ 2 0 1 ~) to the pane before it looks at any key
+table, so the key tables that guard a watch session cannot stop one. ai-watch
+asks the terminal not to bracket pastes, but a terminal can do it anyway: the
+mode may have been left on, or a terminal or multiplexer in between may always
+bracket. So the paste is removed here, before tmux reads it.
+
+What the relay guarantees: the start marker ESC [ 2 0 0 ~ never reaches the
+command, however the input is split into reads and whatever the pasted text
+contains. Without a start marker tmux treats everything as ordinary keys,
+which the watch session's key tables swallow.
+
+- A paste is dropped whole: both markers and everything between them.
+- A start marker that arrives in pieces is caught when its last byte arrives.
+  The first pieces have gone on by then; they are a few harmless keys.
+- If the end marker does not arrive, input is dropped until it does, or until
+  the terminal has been silent for PASTE_TIMEOUT seconds. Dropped, never
+  passed on late. After the silence, keys work again, so a lost end marker
+  cannot lock the watcher out of detaching.
+
+Everything else is passed through unchanged in both directions: keys, the
+prefix, mouse reports, the terminal's answers to tmux. Window size changes are
+forwarded, the terminal's modes are restored on exit, and the exit status is
+the command's.
+"""
+
+import errno
+import fcntl
+import os
+import pty
+import select
+import signal
+import sys
+import termios
+import tty
+
+START = b"\x1b[200~"
+END = b"\x1b[201~"
+ESC = 0x1B
+PASTE_TIMEOUT = 1.0
+
+
+class PasteFilter:
+    """Remove bracketed pastes from a stream of bytes fed in pieces."""
+
+    def __init__(self):
+        self.in_paste = False
+        # How many bytes of START the output so far ends with. It counts
+        # bytes already passed on in earlier pieces, so a marker cannot be
+        # put together from pieces, nor from the text on both sides of a
+        # dropped paste.
+        self.start_seen = 0
+        # The last bytes passed on in earlier pieces, to work that out again
+        # after a paste has been cut out.
+        self.tail = b""
+        # How many bytes of END the dropped input so far ends with.
+        self.end_seen = 0
+
+    def abandon_paste(self):
+        """Stop waiting for an end marker that did not come."""
+        self.in_paste = False
+        self.end_seen = 0
+
+    def feed(self, data):
+        """Return the part of data to pass on."""
+        out = bytearray()
+        # Bytes at the end of out that belong to a start marker in progress.
+        held = 0
+        i = 0
+        size = len(data)
+        while i < size:
+            byte = data[i]
+            if self.in_paste:
+                if self.end_seen == 0 and byte != ESC:
+                    # Skip to the next byte that can begin the end marker.
+                    i = data.find(b"\x1b", i)
+                    if i < 0:
+                        break
+                    continue
+                if byte == END[self.end_seen]:
+                    self.end_seen += 1
+                    if self.end_seen == len(END):
+                        self.abandon_paste()
+                else:
+                    self.end_seen = 1 if byte == ESC else 0
+                i += 1
+                continue
+
+            # ESC occurs only at the start of a marker, so after a byte that
+            # does not fit, the only possible new beginning is that byte.
+            if byte == START[self.start_seen]:
+                self.start_seen += 1
+                held += 1
+            elif byte == ESC:
+                self.start_seen = 1
+                held = 1
+            else:
+                self.start_seen = 0
+                held = 0
+            i += 1
+            if self.start_seen == len(START):
+                # Complete: take back the marker bytes still in this piece
+                # (all of them, unless the marker was split across reads) and
+                # drop this byte. What was passed on earlier stays counted.
+                held -= 1
+                if held:
+                    del out[-held:]
+                held = 0
+                self.in_paste = True
+                self.end_seen = 0
+                # The output now ends where it did before this marker; it
+                # may end with the beginning of another one.
+                end = (self.tail + bytes(out))[-(len(START) - 1):]
+                self.start_seen = 0
+                for length in range(len(end), 0, -1):
+                    if START.startswith(end[-length:]):
+                        self.start_seen = length
+                        break
+            else:
+                out.append(byte)
+        self.tail = (self.tail + bytes(out))[-(len(START) - 1):]
+        return bytes(out)
+
+
+def write_all(fd, data):
+    while data:
+        try:
+            written = os.write(fd, data)
+        except BlockingIOError:
+            select.select([], [fd], [])
+            continue
+        data = data[written:]
+
+
+def exit_code(status):
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return os.WEXITSTATUS(status)
+
+
+def relay(argv):
+    stdin = sys.stdin.fileno()
+    stdout = sys.stdout.fileno()
+    # Without a terminal there is nothing to filter; let the command say so.
+    if not os.isatty(stdin):
+        os.execvp(argv[0], argv)
+
+    window = fcntl.ioctl(stdin, termios.TIOCGWINSZ, b"\0" * 8)
+    saved = termios.tcgetattr(stdin)
+    child, master = pty.fork()
+    if child == 0:
+        try:
+            # The size must be right before the command first asks for it.
+            fcntl.ioctl(0, termios.TIOCSWINSZ, window)
+            os.execvp(argv[0], argv)
+        except OSError as error:
+            sys.stderr.write("ai-watch-relay: %s: %s\n" % (argv[0], error.strerror))
+        os._exit(127)
+
+    def resize(*_):
+        try:
+            fcntl.ioctl(master, termios.TIOCSWINSZ,
+                        fcntl.ioctl(stdin, termios.TIOCGWINSZ, b"\0" * 8))
+        except OSError:
+            pass
+
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGWINCH, resize)
+    for signum in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(signum, stop)
+
+    paste = PasteFilter()
+    stdin_open = True
+    try:
+        # Raw: every byte the terminal sends goes to the command as it is,
+        # with no echo, no line editing and no signals made from keys here.
+        tty.setraw(stdin)
+        resize()
+        while True:
+            watched = [master, stdin] if stdin_open else [master]
+            timeout = PASTE_TIMEOUT if paste.in_paste else None
+            ready, _, _ = select.select(watched, [], [], timeout)
+            if not ready:
+                paste.abandon_paste()
+                continue
+            if master in ready:
+                try:
+                    data = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    data = b""
+                if not data:
+                    break  # the command has gone
+                write_all(stdout, data)
+            if stdin in ready:
+                try:
+                    data = os.read(stdin, 65536)
+                except OSError:
+                    data = b""
+                if not data:
+                    stdin_open = False  # the terminal has gone
+                    break
+                data = paste.feed(data)
+                if data:
+                    write_all(master, data)
+    finally:
+        signal.signal(signal.SIGWINCH, signal.SIG_DFL)
+        try:
+            termios.tcsetattr(stdin, termios.TCSADRAIN, saved)
+        except (OSError, termios.error):
+            pass
+        # Closing the command's terminal hangs it up if it is still there.
+        os.close(master)
+    _, status = os.waitpid(child, 0)
+    return exit_code(status)
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        sys.stderr.write("Usage: ai-watch-relay command [argument ...]\n")
+        return 0 if len(sys.argv) > 1 else 2
+    return relay(sys.argv[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
