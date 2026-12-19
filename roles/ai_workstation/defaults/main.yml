@@ -3,7 +3,7 @@
 # or a Cloudflare Tunnel should not gain services or downloads it never asked
 # for. Turn on what you need with -e, e.g.
 #   make provision ARGS="-e ai_workstation_enabled=true -e ai_workstation_cloudflared_ssh_tunnel=true"
-ai_workstation_enabled: false  ## Deploy the AI tmux helpers (ai-tmux-ensure, ai-watch) and restore the AI tmux server at boot
+ai_workstation_enabled: false  ## Deploy the AI tmux helpers (ai-tmux-ensure, ai-watch, ai-log) and ai.conf, and restore the AI tmux server at boot
 ai_workstation_cloudflared_ssh_tunnel: false  ## Install cloudflared and run a Cloudflare Tunnel for SSH as a systemd user service (Linux)
 
 # Where the helper scripts go. ~/.local/bin is put on PATH by the bash and zsh

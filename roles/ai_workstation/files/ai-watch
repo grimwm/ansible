@@ -1,31 +1,126 @@
 #!/usr/bin/env bash
 # Managed by Ansible: the ai_workstation role of https://github.com/grimwm/ansible
-# ai-watch: watch the dedicated AI tmux server (socket "ai") without disturbing it.
+# ai-watch: watch the dedicated AI tmux server (socket "ai") without typing
+# into it.
 #
-# Attaches read-only by default: keystrokes never reach the panes, while tmux
-# commands still work, so you can enter copy mode (prefix [ or prefix BSpace),
-# switch windows (prefix n / p / w) and detach (prefix d).
+# How it works. A read-only tmux client (attach -r) is no use for watching:
+# tmux lets it run only detach-client and switch-client, so switching windows
+# and copy mode do nothing. Instead ai-watch creates a session of its own,
+# watch-<pid>, linked to the session it watches: both show the same windows,
+# but each has its own current window, so looking around never moves the view
+# of anyone attached to "main". The watch session is removed on detach.
+#
+# The keystroke guard. The watch session uses the key table "ai-watch" in
+# place of tmux's root table. In it every key and mouse event is bound to
+# nothing, so typing, Enter and a middle-click paste are swallowed instead of
+# reaching the pane. Only the prefix leads anywhere: to the table
+# "ai-watch-prefix", which holds nothing but commands that look (switch
+# window, copy mode, detach). The normal prefix table is never reachable from
+# a watch session, because it can paste, send the prefix key to the pane, open
+# the command prompt and switch to a writable session. The session's own
+# prefix option is off, so tmux cannot jump to the normal prefix table.
+#
+# Pastes. tmux hands a bracketed paste to the pane before it looks at any key
+# table, so the tables cannot stop one. Two things do. The tmux client runs
+# behind ai-watch-relay, which removes every bracketed paste from the
+# terminal's input before tmux reads it; this holds even when the terminal
+# brackets pastes without being asked. And bracketed paste is not turned on
+# for the watching terminal in the first place, with assume-paste-time 0, so a
+# paste normally arrives as ordinary keys, which the tables swallow.
+#
+# Copy mode belongs to the pane, not to the watcher: while you scroll, the
+# pane is in copy mode for everyone, and keys another tmux client sends to it
+# go to copy mode. ai-watch leaves copy mode again when it exits; for long
+# reading use ai-log, which reads the saved output and touches nothing.
+#
+# ai-watch --rw is the plain interactive attach: the only mode in which typing
+# reaches the panes.
+#
+# The watch mode needs python3, for ai-watch-relay; without it ai-watch
+# refuses to watch rather than watch unguarded.
+#
+# For testing, AI_TMUX_SOCKET and AI_TMUX_ENSURE override the socket name and
+# the path of ai-tmux-ensure.
 set -euo pipefail
+
+SOCKET="${AI_TMUX_SOCKET:-ai}"
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+SELF="$SELF_DIR/$(basename "$0")"
+# Slots in the server's terminal-features and terminal-overrides arrays that
+# are filled only while a watcher attaches.
+FEATURE_SLOT="terminal-features[900]"
+OVERRIDE_SLOT="terminal-overrides[900]"
 
 usage() {
   cat <<'EOF'
 Usage: ai-watch [--rw] [session]
 
-Attach to the dedicated AI tmux server (tmux -L ai), read-only by default, so
-watching AI agents never types into their panes. The session is created first
-if it does not exist yet.
+Watch the dedicated AI tmux server (tmux -L ai) without typing into it. The
+"main" session is created first if it does not exist yet.
+
+By default ai-watch attaches to a session of its own, watch-<pid>, linked to
+the watched one: the same windows, but its own current window, so looking
+around does not move anyone else's view. It starts on the "claude" window and
+is removed when you detach. The status line shows WATCH.
+
+Keystroke guard: in a watch session nothing you type, paste or click reaches
+a pane; a paste is dropped before tmux sees it. Only these keys do anything (the prefix is C-s unless the server's
+configuration sets another):
+
+  prefix n / p / l     next, previous, last window
+  prefix 0-9           window by number
+  prefix w             menu of windows
+  prefix BSpace or [   copy mode: scroll and search, q leaves it
+  prefix PageUp        copy mode, one page up
+  mouse wheel          scroll back (copy mode; leaves it at the bottom)
+  mouse drag           select and copy text
+  click or wheel on the status line   switch window
+  prefix ?             show this key list
+  prefix d             detach
+
+Copy mode belongs to the pane, so the pane is in copy mode for every client
+while you scroll; leave it (q) when done. For long reading use ai-log.
 
 Options:
-  --rw        attach with write access (interactive; keys reach the panes)
+  --rw        attach straight to the session with write access. This is the
+              only mode in which typing reaches the panes.
   -h, --help  show this help
 
 Arguments:
-  session     tmux session to attach to (default: main)
-
-In read-only mode, tmux commands still work: prefix [ enters copy mode to
-scroll and search, prefix n/p/w switches windows, prefix d detaches.
+  session     tmux session to watch (default: main)
 EOF
 }
+
+ai_tmux() {
+  tmux -L "$SOCKET" "$@"
+}
+
+shell_quote() {
+  printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
+# Internal: show a menu of the windows of a watch session on one client. Run
+# by the "prefix w" binding. A menu, not choose-tree: the tree can kill
+# windows, run commands and move the client to a writable session.
+window_menu() {
+  local session="$1" client="$2" index name key
+  local -a menu=(display-menu -c "$client" -T "#[align=centre]Windows" -x C -y C)
+  while IFS=$'\t' read -r index name; do
+    key=""
+    if [ "$index" -lt 10 ]; then
+      key="$index"
+    fi
+    # "#" starts a tmux format in a menu label; double it to show it as is.
+    menu+=("$index: ${name//#/##}" "$key" "select-window -t '=$session:$index'")
+  done < <(ai_tmux list-windows -t "=$session" -F "#{window_index}	#{window_name}")
+  ai_tmux "${menu[@]}"
+}
+
+if [ "${1:-}" = "--window-menu" ]; then
+  [ "$#" -eq 3 ] || exit 2
+  window_menu "$2" "$3"
+  exit 0
+fi
 
 read_only=1
 session="main"
@@ -48,12 +143,137 @@ if [ "$#" -gt 0 ]; then
   echo "ai-watch: unexpected argument: $1" >&2; usage >&2; exit 2
 fi
 
-# Creates the "main" session (claude, muse, shell windows) and applies the AI
-# server options only when the session is missing; otherwise leaves it alone.
-"$HOME/.local/bin/ai-tmux-ensure"
-
-if [ "$read_only" -eq 1 ]; then
-  exec tmux -L ai attach-session -r -t "$session"
-else
-  exec tmux -L ai attach-session -t "$session"
+# Creates the "main" session (claude, muse, shell windows) when it is missing,
+# loads ai.conf and starts the pane logs; never sends keys to a pane.
+ensure="${AI_TMUX_ENSURE:-$SELF_DIR/ai-tmux-ensure}"
+if [ ! -x "$ensure" ]; then
+  ensure="$HOME/.local/bin/ai-tmux-ensure"
 fi
+"$ensure"
+
+if ! ai_tmux has-session -t "=$session" 2>/dev/null; then
+  echo "ai-watch: no session '$session' on the AI tmux server" >&2
+  exit 1
+fi
+
+if [ "$read_only" -eq 0 ]; then
+  exec tmux -L "$SOCKET" attach-session -t "=$session"
+fi
+
+# The relay is part of the guard, so there is no watching without it.
+relay="$SELF_DIR/ai-watch-relay"
+if [ ! -f "$relay" ]; then
+  relay="$HOME/.local/bin/ai-watch-relay"
+fi
+if [ ! -f "$relay" ] || ! command -v python3 >/dev/null 2>&1; then
+  echo "ai-watch: ai-watch-relay and python3 are needed to watch safely" >&2
+  exit 1
+fi
+
+watch="watch-$$"
+
+# The watch key tables belong to the server and are shared by every watch
+# session. Binding again replaces a binding, so this is safe to repeat. The
+# tables are never emptied first: a key with no binding in a session's own
+# table is passed to the pane, so "Any" must be there at every moment.
+prefix="$(ai_tmux show-options -gv prefix 2>/dev/null || true)"
+case "$prefix" in
+  ""|None) prefix="C-s" ;;
+esac
+# Entering copy mode also marks the pane, so that leaving ai-watch can take
+# the pane out of copy mode again.
+mark="set-option -pF @ai_watch_copy '#{session_name}'"
+help="WATCH: keys do not reach the panes | $prefix then n/p/l/0-9/w: windows, BSpace: scroll (q leaves), d: detach"
+menu="AI_TMUX_SOCKET=$(shell_quote "$SOCKET") $(shell_quote "$SELF") --window-menu '#{session_name}' '#{client_name}'"
+
+bindings=(
+  bind-key -T ai-watch Any "" ";"
+  bind-key -T ai-watch "$prefix" switch-client -T ai-watch-prefix ";"
+  bind-key -T ai-watch WheelUpPane "copy-mode -e ; $mark" ";"
+  bind-key -T ai-watch MouseDrag1Pane "copy-mode -M ; $mark" ";"
+  bind-key -T ai-watch MouseDown1Status select-window -t = ";"
+  bind-key -T ai-watch WheelUpStatus previous-window ";"
+  bind-key -T ai-watch WheelDownStatus next-window ";"
+  bind-key -T ai-watch-prefix Any "" ";"
+  bind-key -T ai-watch-prefix d detach-client ";"
+  bind-key -T ai-watch-prefix n next-window ";"
+  bind-key -T ai-watch-prefix p previous-window ";"
+  bind-key -T ai-watch-prefix l last-window ";"
+  bind-key -T ai-watch-prefix w run-shell -b "$menu" ";"
+  bind-key -T ai-watch-prefix BSpace "copy-mode ; $mark" ";"
+  bind-key -T ai-watch-prefix "[" "copy-mode ; $mark" ";"
+  bind-key -T ai-watch-prefix PPage "copy-mode -u ; $mark" ";"
+  bind-key -T ai-watch-prefix "?" display-message -d 8000 "$help"
+)
+for index in 0 1 2 3 4 5 6 7 8 9; do
+  bindings+=(";" bind-key -T ai-watch-prefix "$index" select-window -t ":=$index")
+done
+ai_tmux "${bindings[@]}"
+
+cleanup() {
+  set +e
+  local pane in_mode owner
+  # Leave copy mode in the panes this watcher put into it.
+  while read -r pane in_mode owner; do
+    [ "$owner" = "$watch" ] || continue
+    if [ "$in_mode" = 1 ]; then
+      ai_tmux send-keys -X -t "$pane" cancel
+    fi
+    ai_tmux set-option -pu -t "$pane" @ai_watch_copy
+  done < <(ai_tmux list-panes -a -F '#{pane_id} #{pane_in_mode} #{@ai_watch_copy}' 2>/dev/null | sort -u)
+  ai_tmux kill-session -t "=$watch"
+  ai_tmux set-option -su "$FEATURE_SLOT"
+  ai_tmux set-option -su "$OVERRIDE_SLOT"
+} 2>/dev/null
+trap cleanup EXIT
+
+# A session with this name can only be left over from a dead process whose
+# pid has been reused.
+ai_tmux kill-session -t "=$watch" 2>/dev/null || true
+
+# Linked session: shares the windows of $session, has its own current window
+# and its own session options. It is fully set up before anything attaches.
+ai_tmux new-session -d -t "$session" -s "$watch"
+# "=name:" is the session with exactly this name; set-option reads a bare
+# "=name" as a window.
+ai_tmux \
+  set-option -t "=$watch:" key-table ai-watch ";" \
+  set-option -t "=$watch:" prefix None ";" \
+  set-option -t "=$watch:" prefix2 None ";" \
+  set-option -t "=$watch:" assume-paste-time 0 ";" \
+  set-option -t "=$watch:" status on ";" \
+  set-option -t "=$watch:" status-style "bg=colour52,fg=colour255" ";" \
+  set-option -t "=$watch:" status-left "#[bg=colour196,fg=colour231,bold] WATCH #[default] " ";" \
+  set-option -t "=$watch:" status-left-length 12 ";" \
+  set-option -t "=$watch:" status-right " keys blocked | $prefix ? keys | $prefix d detach " ";" \
+  set-option -t "=$watch:" status-right-length 60
+
+# Start on the claude window rather than whichever window was current, which
+# may be an empty shell. A watched session without one keeps its own choice.
+ai_tmux select-window -t "=$watch:=claude" 2>/dev/null || true
+
+# Bracketed paste, first layer: do not turn it on. tmux turns it on for a
+# terminal that supports it; "bpaste@" in terminal-features removes the feature
+# for good from a client that attaches while the entry is there (tmux 3.8; the
+# terminal-overrides entry does the same for the capability itself). Both
+# entries are removed again at once, so clients that attach later, such as
+# ai-watch --rw, keep bracketed paste. The commands run as one tmux command
+# sequence, so no other client can attach in between. A paste into the watcher
+# then arrives as ordinary keys and is swallowed.
+#
+# Second layer: the client runs behind ai-watch-relay, which drops a bracketed
+# paste that the terminal sends all the same, before tmux can read it.
+if [ -t 1 ]; then
+  printf '\033[?2004l'
+fi
+# ignore-size: while a client is attached with write access, this one does not
+# count for the size of the windows (as with the old attach -r). Alone, it does.
+# destroy-unattached: tmux removes the watch session itself on detach, even if
+# this script is killed before its own cleanup runs.
+python3 "$relay" tmux -L "$SOCKET" \
+  set-option -s "$FEATURE_SLOT" "*:bpaste@" ";" \
+  set-option -s "$OVERRIDE_SLOT" "*:Enbp@" ";" \
+  attach-session -f ignore-size -t "=$watch" ";" \
+  set-option -su "$FEATURE_SLOT" ";" \
+  set-option -su "$OVERRIDE_SLOT" ";" \
+  set-option -t "=$watch:" destroy-unattached on
