@@ -5,6 +5,21 @@
     state: directory
     mode: "0755"
 
+- name: Ensure the tmux configuration directory exists
+  ansible.builtin.file:
+    path: "{{ ansible_facts['env']['HOME'] }}/.config/tmux"
+    state: directory
+    mode: "0755"
+
+# The AI tmux server's own configuration. ai-tmux-ensure starts the server with
+# it and loads it again into a running server, so a change here needs no
+# restart: run ai-tmux-ensure (ai-watch does) after provisioning.
+- name: Deploy the AI tmux server configuration
+  ansible.builtin.template:
+    src: ai.conf.j2
+    dest: "{{ ansible_facts['env']['HOME'] }}/.config/tmux/ai.conf"
+    mode: "0644"
+
 # The ensure helper is a template only so the start directory can be set with
 # ai_workstation_repo_dir; the script stays readable on the machine.
 - name: Deploy ai-tmux-ensure
@@ -13,11 +28,14 @@
     dest: "{{ ai_workstation_bin_dir | expanduser }}/ai-tmux-ensure"
     mode: "0755"
 
-- name: Deploy ai-watch
+- name: Deploy ai-watch and ai-log
   ansible.builtin.copy:
-    src: ai-watch
-    dest: "{{ ai_workstation_bin_dir | expanduser }}/ai-watch"
+    src: "{{ item }}"
+    dest: "{{ ai_workstation_bin_dir | expanduser }}/{{ item }}"
     mode: "0755"
+  loop:
+    - ai-watch
+    - ai-log
 
 # A user service rather than a line in a shell rc file: lingering user services
 # start at boot, before anyone logs in, so agents can reconnect right after a

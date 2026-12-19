@@ -3,26 +3,105 @@
 #
 # Make sure the dedicated AI tmux server (socket "ai") has its "main" session,
 # with one window each for Claude Code, Muse Code and a spare shell. It is a
-# separate server from your own default tmux, so AI agents never share sessions,
-# options or key bindings with you.
+# separate server from your own default tmux, so AI agents never share sessions
+# or options with you.
 #
-# Safe to run at any time: when the session already exists nothing is created,
-# and no keys are ever sent to a pane.
+# The server is configured by ~/.config/tmux/ai.conf (prefix C-s, windows
+# numbered from 1, mouse, long scrollback). A new server starts with that file;
+# a server that is already running has it loaded again, so it picks up changes
+# without a restart. Windows that already exist keep their index: base-index
+# only numbers new windows.
+#
+# Everything written to the claude, muse and shell panes is also appended to
+# ~/.local/state/ai-logs/<window>-YYYYMMDD.log, so output survives a cleared
+# screen or a restarted server. Read the logs with ai-log. The date is the day
+# the log was started; the first run of this script on a later day starts a new
+# file. Logs not written to for 14 days are deleted.
+#
+# Safe to run at any time: when the session already exists no window is
+# created, a pane that is already logged is left alone, and no keys are ever
+# sent to a pane.
+#
+# For testing, AI_TMUX_SOCKET, AI_TMUX_CONF, AI_TMUX_LOG_DIR and
+# AI_TMUX_REPO_DIR override the socket name and the paths.
 set -euo pipefail
 
-SOCKET="ai"
-REPO_DIR="{% if ai_workstation_repo_dir | length > 0 %}{{ ai_workstation_repo_dir | expanduser }}{% else %}$HOME/Documents/Repositories{% endif %}"
+SOCKET="${AI_TMUX_SOCKET:-ai}"
+CONF="${AI_TMUX_CONF:-$HOME/.config/tmux/ai.conf}"
+LOG_DIR="${AI_TMUX_LOG_DIR:-$HOME/.local/state/ai-logs}"
+LOG_KEEP_DAYS=14
+LOG_WINDOWS="claude muse shell"
+REPO_DIR="${AI_TMUX_REPO_DIR:-{% if ai_workstation_repo_dir | length > 0 %}{{ ai_workstation_repo_dir | expanduser }}{% else %}$HOME/Documents/Repositories{% endif %}}"
 mkdir -p "$REPO_DIR"
 
-# -f /dev/null: do not load ~/.tmux.conf, which belongs to the human session.
-if ! tmux -L "$SOCKET" -f /dev/null has-session -t main 2>/dev/null; then
-  tmux -L "$SOCKET" -f /dev/null new-session -d -s main -n claude -c "$REPO_DIR"
-  tmux -L "$SOCKET" -f /dev/null new-window -t main: -n muse -c "$REPO_DIR"
-  tmux -L "$SOCKET" -f /dev/null new-window -t main: -n shell -c "$REPO_DIR"
-  tmux -L "$SOCKET" -f /dev/null select-window -t main:claude
+ai_tmux() {
+  tmux -L "$SOCKET" "$@"
+}
+
+# Quote a string for the shell that runs the pipe-pane command.
+shell_quote() {
+  printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
+# Without ai.conf, fall back to an empty configuration rather than
+# ~/.tmux.conf, which belongs to the human session.
+conf_file="/dev/null"
+if [ -r "$CONF" ]; then
+  conf_file="$CONF"
+else
+  echo "ai-tmux-ensure: $CONF not found; using tmux defaults" >&2
+fi
+
+server_was_running=0
+if ai_tmux list-sessions >/dev/null 2>&1; then
+  server_was_running=1
+fi
+
+if ! ai_tmux has-session -t "=main" 2>/dev/null; then
+  # -f only matters to the command that starts the server.
+  tmux -L "$SOCKET" -f "$conf_file" new-session -d -s main -n claude -c "$REPO_DIR"
+  ai_tmux new-window -d -t "=main:" -n muse -c "$REPO_DIR"
+  ai_tmux new-window -d -t "=main:" -n shell -c "$REPO_DIR"
+fi
+
+# A server that was already running started with an older configuration, or
+# none: load ai.conf into it. This changes options and key bindings only.
+if [ "$server_was_running" -eq 1 ] && [ "$conf_file" != /dev/null ]; then
+  ai_tmux source-file "$conf_file" ||
+    echo "ai-tmux-ensure: could not load $conf_file into the running server" >&2
 fi
 
 # Size each window to the largest attached client rather than the most recent
-# one, so a small terminal that attaches to watch does not shrink the panes of
-# the larger terminals already attached.
-tmux -L "$SOCKET" set-option -g window-size largest
+# one, so a small terminal that attaches does not shrink the panes of the
+# larger terminals already attached.
+ai_tmux set-option -g window-size largest
+
+# Persistent logs. pipe-pane -o toggles: run on a pane that already has a pipe
+# it would close it. So a pipe is only started on a pane without one, or to
+# replace this script's own pipe when its log is from an earlier day or gone.
+# The pane option @ai_log_file records which file a pane is logged to; a pipe
+# somebody else started (no @ai_log_file) is never touched.
+mkdir -p "$LOG_DIR"
+chmod 700 "$LOG_DIR"
+find "$LOG_DIR" -maxdepth 1 -type f -name '*.log' -mtime +"$LOG_KEEP_DAYS" -delete
+
+today="$(date +%Y%m%d)"
+for window in $LOG_WINDOWS; do
+  log="$LOG_DIR/$window-$today.log"
+  panes="$(ai_tmux list-panes -t "=main:=$window" \
+    -F '#{pane_id} #{pane_pipe} #{@ai_log_file}' 2>/dev/null || true)"
+  [ -n "$panes" ] || continue
+  while read -r pane piped current; do
+    if [ "$piped" = 1 ]; then
+      [ -n "$current" ] || continue
+      if [ "$current" = "$log" ] && [ -f "$log" ]; then
+        continue
+      fi
+      ai_tmux pipe-pane -t "$pane"
+    fi
+    (umask 077 && : >>"$log")
+    chmod 600 "$log"
+    ai_tmux pipe-pane -o -t "$pane" "exec cat >> $(shell_quote "$log")"
+    ai_tmux set-option -p -t "$pane" @ai_log_file "$log"
+  done <<<"$panes"
+done

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Managed by Ansible: the ai_workstation role of https://github.com/grimwm/ansible
+# ai-log: read the saved output of a window of the AI tmux server.
+#
+# ai-tmux-ensure appends everything written to the claude, muse and shell
+# panes to ~/.local/state/ai-logs/<window>-YYYYMMDD.log. This opens all days of
+# one window, oldest first, at the end, without touching the tmux server.
+set -euo pipefail
+
+LOG_DIR="${AI_TMUX_LOG_DIR:-$HOME/.local/state/ai-logs}"
+
+usage() {
+  cat <<'EOF_USAGE'
+Usage: ai-log [claude|muse|shell]
+
+Open the saved output of one window of the AI tmux server (default: claude) in
+less, all days joined oldest first, positioned at the end. The logs are the
+raw terminal output, so a full-screen program leaves control sequences in them.
+
+Logs are in ~/.local/state/ai-logs/<window>-YYYYMMDD.log and are deleted after
+14 days without a write. Reading them never touches the tmux server.
+
+Options:
+  -h, --help  show this help
+EOF_USAGE
+}
+
+window="claude"
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  -*) echo "ai-log: unknown option: $1" >&2; usage >&2; exit 2 ;;
+  "") ;;
+  *) window="$1" ;;
+esac
+if [ "$#" -gt 1 ]; then
+  echo "ai-log: unexpected argument: $2" >&2; usage >&2; exit 2
+fi
+case "$window" in
+  *[!A-Za-z0-9_-]*)
+    echo "ai-log: not a window name: $window" >&2; exit 2 ;;
+esac
+
+# The date in the name makes the sorted glob oldest first.
+shopt -s nullglob
+logs=("$LOG_DIR/$window"-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].log)
+if [ "${#logs[@]}" -eq 0 ]; then
+  echo "ai-log: no logs for window '$window' in $LOG_DIR" >&2
+  exit 1
+fi
+
+cat -- "${logs[@]}" | less -R +G

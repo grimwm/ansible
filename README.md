@@ -93,7 +93,7 @@ you pass `dev_machine=true` (which is what `make provision-dev` does).
 | `nvim` | yes | Installs Neovim — apt/dnf on Linux, Homebrew on macOS, winget on Windows — plus the tree-sitter CLI, ripgrep and fd on Linux and macOS (and lazygit on macOS). Where a Linux distribution's Neovim is older than LazyVim needs, the official release goes into `~/.local/nvim`. Deploys a [LazyVim](https://www.lazyvim.org) configuration to `~/.config/nvim` or `%LOCALAPPDATA%\nvim`; see [Neovim](#neovim). |
 | `git` | yes | Sets global git config on Unix: identity (only if `git_user_name`/`git_user_email` are set), aliases (`st`, `ci`, `co`, `br`, `amend`, `unstage`, `last`), `init.defaultBranch=main`, merge-on-pull, colored output, and prune-on-fetch. Deploys a git-aware prompt to `~/.zshrc.d/` and `~/.bashrc.d/`. |
 | `tmux` | | Installs tmux — apt/dnf on Linux, Homebrew on macOS, MSYS2 via winget on Windows — and deploys `tmux.conf`. On Linux with systemd it also adds a drop-in for every `tmux-spawn-*.scope`: a pane survives an OOM kill of one of its processes, and a pane is capped at 75% of RAM. |
-| `ai_workstation` | | Opt-in. With `ai_workstation_enabled=true`, deploys `ai-tmux-ensure` and `ai-watch` for a dedicated AI tmux server and restores it at boot. With `ai_workstation_cloudflared_ssh_tunnel=true`, installs `cloudflared` and a systemd user service that keeps a Cloudflare Tunnel for SSH connected. See [AI workstation and remote SSH](#ai-workstation-and-remote-ssh). |
+| `ai_workstation` | | Opt-in. With `ai_workstation_enabled=true`, deploys `ai-tmux-ensure`, `ai-watch`, `ai-log` and `~/.config/tmux/ai.conf` for a dedicated AI tmux server, logs its panes to files and restores it at boot. With `ai_workstation_cloudflared_ssh_tunnel=true`, installs `cloudflared` and a systemd user service that keeps a Cloudflare Tunnel for SSH connected. See [AI workstation and remote SSH](#ai-workstation-and-remote-ssh). |
 | `kitty` | | Installs the kitty terminal on Linux and macOS and deploys `~/.config/kitty/kitty.conf`. |
 | `iterm2` | | macOS only: installs iTerm2 via Homebrew Cask. |
 | `wsl2` | | Windows only: enables the WSL and Virtual Machine Platform features (rebooting if needed), updates the WSL kernel, sets WSL 2 as the default, installs and defaults `wsl_default_distribution`, and writes `~/.wslconfig`. |
@@ -117,7 +117,7 @@ Run `make vars` for the current list. All of these can be overridden with
 | `golang_version` | `1.25.6` | Go toolchain version to install. |
 | `ssh_identity_file` | `~/.ssh/id_ed25519` | Key offered to every SSH host the role writes. |
 | `ssh_hosts_file` | `~/.config/workstation/ssh_hosts.yml` | Private list of SSH hosts, kept outside the repository. |
-| `ai_workstation_enabled` | `false` | Deploy the AI tmux helpers and restore the AI tmux server at boot. |
+| `ai_workstation_enabled` | `false` | Deploy the AI tmux helpers and `ai.conf`, and restore the AI tmux server at boot. |
 | `ai_workstation_cloudflared_ssh_tunnel` | `false` | Install `cloudflared` and run a Cloudflare Tunnel for SSH (Linux). |
 | `ai_workstation_cloudflared_ssh_token_file` | `~/.secrets/cloudflared-ssh.tok` | File holding the tunnel token, created by you and never committed. |
 | `wsl_default_distribution` | `Ubuntu` | WSL distro to install. A bare name tracks the newest stable LTS; pin (e.g. `Ubuntu-24.04`) for reproducibility. |
@@ -134,7 +134,8 @@ work on it over SSH without getting in the way of the person who owns it. Both
 parts are opt-in, so a normal `make provision` changes nothing here:
 
 ```bash
-# Dedicated AI tmux server helpers (ai-tmux-ensure, ai-watch), restored at boot
+# Dedicated AI tmux server: ai.conf and the helpers ai-tmux-ensure, ai-watch
+# and ai-log, restored at boot
 make provision ARGS="-e ai_workstation_enabled=true --tags ai-workstation"
 
 # cloudflared plus a systemd user service that keeps an SSH tunnel connected
@@ -149,8 +150,10 @@ signed in by you; the role does not manage them.
 
 | Path | What it is |
 | --- | --- |
-| `~/.local/bin/ai-tmux-ensure` | Creates the `main` session on the separate tmux server `tmux -L ai` if it is missing, with windows `claude`, `muse` and `shell` started in `~/Documents/Repositories`. Sets `window-size largest`. Safe to run any time: it never sends keys to a pane. |
-| `~/.local/bin/ai-watch` | Attaches to that server **read-only**, for watching agents without typing into them. |
+| `~/.config/tmux/ai.conf` | Configuration of the AI tmux server only: prefix `C-s`, windows and panes numbered from 1, prefix `BSpace` for copy mode, mouse on, 50000 lines of scrollback. |
+| `~/.local/bin/ai-tmux-ensure` | Creates the `main` session on the separate tmux server `tmux -L ai` if it is missing, with windows `claude`, `muse` and `shell` started in `~/Documents/Repositories`. Starts the server with `ai.conf`, or loads it into a server that is already running. Sets `window-size largest` and starts the pane logs. Safe to run any time: it never sends keys to a pane. |
+| `~/.local/bin/ai-watch` | Opens a watch-only view of that server: a linked session with a keystroke guard, so nothing you type, paste or click reaches a pane. `ai-watch --rw` is the normal, writable attach. |
+| `~/.local/bin/ai-log` | Opens the saved output of the `claude`, `muse` or `shell` window in `less`. |
 | `~/.config/systemd/user/ai-tmux.service` | Runs `ai-tmux-ensure` once at boot (Linux with systemd). |
 | `~/.local/bin/cloudflared` | Cloudflare's tunnel client, pinned by `ai_workstation_cloudflared_version` and checked against its SHA-256 digest. An existing install of the same version is left alone. |
 | `~/.config/systemd/user/cloudflared-ssh.service` | Runs `cloudflared tunnel run` with the token read from a private file. Enabled and started only once that file exists. |
@@ -160,26 +163,95 @@ services start at boot and keep running after you log out.
 
 ### Dedicated AI tmux server
 
-AI agents run in `tmux -L ai`, a tmux server of its own that does not load
-`~/.tmux.conf`. Your own tmux sessions, options and prefix key stay separate.
+AI agents run in `tmux -L ai`, a tmux server of its own. It does not load
+`~/.tmux.conf`: your own tmux sessions and options stay separate. Its
+configuration is `~/.config/tmux/ai.conf`, which gives it the same prefix
+(`C-s`), numbering from 1 and copy mode key (prefix `BSpace`) as the `tmux`
+role's `tmux.conf`, with the mouse on and a long scrollback.
 
 ```bash
 ai-tmux-ensure                 # create the AI session if it is missing
-tmux -L ai attach -t main      # attach interactively
-ai-watch                       # attach read-only (default session: main)
-ai-watch other-session         # read-only, another session
-ai-watch --rw                  # attach with write access, same as a normal attach
+ai-watch                       # watch; nothing you type reaches a pane
+ai-watch other-session         # watch another session
+ai-watch --rw                  # attach with write access (tmux -L ai attach -t main)
+ai-log                         # read the saved output of the claude window
+ai-log shell                   # ... or of muse or shell
 ```
 
-In read-only mode keystrokes never reach the panes, but tmux commands still
-work: the prefix followed by `[` enters copy mode to scroll and search, the
-prefix with `n`, `p` or `w` switches windows, and the prefix with `d` detaches.
-`ai-watch --help` prints this.
+`ai-tmux-ensure` starts a new server with `ai.conf`, and loads the file again
+into a server that is already running, so a change to it applies without a
+restart. One thing does not change on a running server: `base-index` numbers
+new windows only, so windows that already exist keep their index (a server
+started before `ai.conf` keeps `claude` at 0 until it is restarted).
 
-`window-size largest` keeps a window at the size of the largest attached
-terminal, so a small terminal watching alongside a larger one does not shrink
-it. If the small terminal is the only one attached, it still sets the size;
-watch from a terminal at least as large as the agents need, or detach when done.
+#### Watching: `ai-watch`
+
+`ai-watch` does not attach to `main` itself. It creates a session of its own,
+`watch-<pid>`, linked to `main`: both show the same windows, but each has its
+own current window, so switching windows while you watch does not move the
+view of anyone attached to `main`. It starts on the `claude` window, shows
+`WATCH` in the status line, and the session is removed when you detach.
+
+A watch session has a **keystroke guard**. It uses its own key table in place
+of tmux's normal one, in which every key and mouse event does nothing, so
+typed text, Enter, a paste and a middle click are swallowed instead of
+reaching the agent. Only these do anything:
+
+| Keys | What they do |
+| --- | --- |
+| prefix `n` / `p` / `l` | Next, previous, last window |
+| prefix `0`-`9` | Window by number |
+| prefix `w` | Menu of windows |
+| prefix `BSpace` or `[`, prefix `PageUp` | Copy mode: scroll and search; `q` leaves it |
+| Mouse wheel | Scroll back (copy mode; leaves it at the bottom) |
+| Mouse drag | Select and copy text |
+| Click or wheel on the status line | Switch window |
+| prefix `?` | Show the keys |
+| prefix `d` | Detach |
+
+The rest of tmux's prefix keys (paste, the command prompt, new, split and kill,
+switching session) are not available while watching. `ai-watch --help` prints
+this list.
+
+**`ai-watch --rw` is the only mode in which typing reaches the panes.** It is
+the plain interactive attach to `main`, with the full set of tmux keys.
+
+Three things to know:
+
+- A read-only tmux client (`tmux attach -r`) is not a way to watch: tmux lets
+  it detach and switch session and nothing else, so switching windows and
+  copy mode do not work in it. That is why `ai-watch` uses a linked session.
+- Copy mode belongs to the pane, not to the watcher. While you scroll, the
+  pane is in copy mode for everyone attached, and keys another tmux client
+  sends to it go to copy mode. Leave copy mode (`q`) when done; `ai-watch`
+  also leaves it for you when it exits. To read back a long way, use `ai-log`.
+- In copy mode with emacs keys (tmux's default unless `EDITOR` names vi),
+  `C-s` searches, so press `q` before a prefix command.
+
+`window-size largest` keeps a window at the size of the largest terminal
+attached with write access, and a watcher is not counted while one is attached,
+so watching from a small or a large terminal does not resize the agents'
+windows. A watcher that is the only client attached does set the size; watch
+from a terminal at least as large as the agents need, or detach when done.
+
+#### Saved output: `ai-log`
+
+`ai-tmux-ensure` also pipes everything written to the `claude`, `muse` and
+`shell` panes to `~/.local/state/ai-logs/<window>-YYYYMMDD.log` (directory
+`0700`, files `0600`), so output is still there after a cleared screen, a
+closed pane or a restart. `ai-log [claude|muse|shell]` opens all days of one
+window in `less`, oldest first, at the end. It reads files only and never
+touches the tmux server.
+
+The date in a name is the day the log was started: the first run of
+`ai-tmux-ensure` on a later day starts a new file. Logs that have not been
+written to for 14 days are deleted by the same run. The logs hold the raw
+terminal output, so a full-screen program leaves control sequences in them,
+and anything an agent prints, secrets included, is in them too.
+
+To check the helpers after changing them, or the keystroke guard on another
+tmux version (it was verified on tmux 3.8), `make test` runs them against a
+throwaway tmux server and a throwaway home directory.
 
 ### Worktrees for agents
 
@@ -239,7 +311,8 @@ from the environment variables `TUNNEL_SERVICE_TOKEN_ID` and
 command line.
 
 Once connected, an agent runs `ai-tmux-ensure` and works inside
-`tmux -L ai`, in its own worktree. You can watch with `ai-watch`.
+`tmux -L ai`, in its own worktree. You can watch with `ai-watch` and read back
+with `ai-log`.
 
 ## SSH hosts
 
