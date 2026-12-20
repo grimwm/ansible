@@ -68,6 +68,13 @@ if ai_tmux list-sessions >/dev/null 2>&1; then
   server_was_running=1
 fi
 
+# Set TMPDIR on a server that is already running before any window is created
+# below, so panes created now also get it. A new server inherits TMPDIR from
+# this script's environment.
+if [ "$server_was_running" -eq 1 ]; then
+  ai_tmux set-environment -g TMPDIR "$HOME/tmp"
+fi
+
 if ! ai_tmux has-session -t "=main" 2>/dev/null; then
   # -f only matters to the command that starts the server.
   tmux -L "$SOCKET" -f "$conf_file" new-session -d -s main -n claude -c "$REPO_DIR"

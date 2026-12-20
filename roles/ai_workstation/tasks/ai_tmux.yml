@@ -122,14 +122,18 @@
         state: directory
         mode: "0755"
 
-    - name: Install the sff-tmp-cleanup service and timer
-      ansible.builtin.copy:
-        src: "{{ item }}"
-        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/{{ item }}"
+    - name: Install the sff-tmp-cleanup service
+      ansible.builtin.template:
+        src: sff-tmp-cleanup.service.j2
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/sff-tmp-cleanup.service"
         mode: "0644"
-      loop:
-        - sff-tmp-cleanup.service
-        - sff-tmp-cleanup.timer
+      notify: Reload systemd user units
+
+    - name: Install the sff-tmp-cleanup timer
+      ansible.builtin.copy:
+        src: sff-tmp-cleanup.timer
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/sff-tmp-cleanup.timer"
+        mode: "0644"
       notify: Reload systemd user units
 
     - name: Flush handlers so the new units are known
@@ -142,3 +146,17 @@
         enabled: true
         state: started
       when: not ansible_check_mode
+
+# Turning the timer off stops and disables it if an earlier run installed it.
+# A timer that was never installed is not an error.
+- name: Stop and disable the sff-tmp-cleanup timer when it is turned off
+  ansible.builtin.systemd_service:
+    name: sff-tmp-cleanup.timer
+    scope: user
+    enabled: false
+    state: stopped
+  when:
+    - not ai_workstation_tmp_cleanup_timer | bool
+    - ansible_facts["system"] == "Linux"
+    - ansible_facts["service_mgr"] == "systemd"
+    - (ansible_facts["env"]["HOME"] ~ "/.config/systemd/user/sff-tmp-cleanup.timer") is exists

@@ -120,8 +120,11 @@ declare -A PROTECT=()
 declare -a PROTECT_LIST=()
 
 protect() {
-  local p="${1% (deleted)}" r
+  local p="$1" r
   case "$p" in /*) ;; *) return 0 ;; esac
+  # The kernel appends " (deleted)" to the link of an unlinked open file, but
+  # a live file can also have that ending, so protect both spellings.
+  case "$p" in *" (deleted)") protect "${p% (deleted)}" ;; esac
   # Also protect the resolved path, for panes in a symlinked worktree.
   r="$(readlink -f -- "$p" 2>/dev/null || true)"
   for p in "$p" "$r"; do
@@ -188,8 +191,21 @@ live_reason() {
       ;;
     esac
   done
+  # Something below the entry belongs to another user.
+  if [ -d "$e" ] && [ ! -L "$e" ] &&
+    [ -n "$(find -P "$e" ! -uid "$UID_NUM" -print -quit 2>/dev/null)" ]; then
+    echo "contains files owned by another user"
+    return
+  fi
+  # A linked git worktree (.git is a file pointing at the main repository),
+  # or one somewhere below the entry.
   if [ -f "$e/.git" ]; then
     echo "git worktree"
+    return
+  fi
+  if [ -d "$e" ] && [ ! -L "$e" ] &&
+    [ -n "$(find -P "$e" -mindepth 2 -name .git -type f -print -quit 2>/dev/null)" ]; then
+    echo "contains a git worktree"
     return
   fi
   if [ -L "$e" ]; then
@@ -214,14 +230,18 @@ owned_by_me() {
 }
 
 # Newest modification time in the entry (itself and everything below it).
+# Fails if the entry cannot be scanned completely (e.g. an unreadable
+# subdirectory), so the caller keeps it.
 newest_mtime() {
   local e="$1" m
   if [ -L "$e" ] || [ ! -d "$e" ]; then
-    m="$(stat -c %Y -- "$e" 2>/dev/null || echo 0)"
+    m="$(stat -c %Y -- "$e" 2>/dev/null)" || return 1
   else
-    m="$(find -P "$e" -printf '%T@\n' 2>/dev/null | cut -d. -f1 | sort -n | tail -1 || true)"
+    m="$(find -P "$e" -printf '%T@\n' 2>/dev/null)" || return 1
+    m="$(printf '%s\n' "$m" | cut -d. -f1 | sort -n | tail -1)"
   fi
-  echo "${m:-0}"
+  [ -n "$m" ] || return 1
+  echo "$m"
 }
 
 remove_entry() {
@@ -258,7 +278,10 @@ consider_tmp() {
     keep "$e" "$reason"
     return 0
   fi
-  m="$(newest_mtime "$e")"
+  if ! m="$(newest_mtime "$e")"; then
+    keep "$e" "could not scan modification times"
+    return 0
+  fi
   if [ "$kind" = worktree ]; then
     if [ "$m" -ge "$wt_cutoff" ]; then
       keep "$e" "unregistered worktree, changed within ${WT_GRACE_DAYS}d"
@@ -282,13 +305,19 @@ if [ "$DRY_RUN" -eq 1 ]; then log "sff-tmp-cleanup: dry run, nothing is removed"
 log "live paths protected: ${#PROTECT_LIST[@]}"
 
 # ---- /tmp -------------------------------------------------------------------
-if [ -d "$TMP_DIR" ]; then
+if [ -L "$TMP_DIR" ]; then
+  log "sff-tmp-cleanup: $TMP_DIR is a symlink, not scanning it"
+elif [ -d "$TMP_DIR" ]; then
   for e in "$TMP_DIR"/*; do
     [ -e "$e" ] || [ -L "$e" ] || continue
     name="${e##*/}"
     case "$name" in
       "claude-$UID_NUM")
         owned_by_me "$e" || continue
+        if [ -L "$e" ] || [ ! -d "$e" ]; then
+          keep "$e" "not a real directory"
+          continue
+        fi
         keep "$e" "Claude Code scratch root, only its stale children are pruned"
         for c in "$e"/*; do
           [ -e "$c" ] || [ -L "$c" ] || continue
@@ -315,7 +344,11 @@ if [ -d "$TMP_DIR" ]; then
 fi
 
 # ---- ~/tmp ------------------------------------------------------------------
-if [ -d "$HOME_TMP" ] && [ "$HOME_TMP" != "$HOME" ] && [ "$HOME_TMP" != / ]; then
+home_real="$(readlink -f -- "$HOME" 2>/dev/null || echo "$HOME")"
+home_tmp_real="$(readlink -f -- "$HOME_TMP" 2>/dev/null || echo "$HOME_TMP")"
+if [ -L "$HOME_TMP" ]; then
+  log "sff-tmp-cleanup: $HOME_TMP is a symlink, not scanning it"
+elif [ -d "$HOME_TMP" ] && [ "$home_tmp_real" != "$home_real" ] && [ "$home_tmp_real" != / ]; then
   for e in "$HOME_TMP"/*; do
     [ -e "$e" ] || [ -L "$e" ] || continue
     owned_by_me "$e" || continue
@@ -328,7 +361,10 @@ if [ -d "$HOME_TMP" ] && [ "$HOME_TMP" != "$HOME" ] && [ "$HOME_TMP" != / ]; the
       keep "$e" "$reason"
       continue
     fi
-    m="$(newest_mtime "$e")"
+    if ! m="$(newest_mtime "$e")"; then
+      keep "$e" "could not scan modification times"
+      continue
+    fi
     if [ "$m" -ge "$home_cutoff" ]; then
       keep "$e" "changed within ${HOME_KEEP_DAYS}d"
       continue
