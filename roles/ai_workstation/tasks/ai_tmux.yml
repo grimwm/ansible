@@ -84,3 +84,61 @@
       when:
         - ai_workstation_enable_linger | bool
         - ai_workstation_linger.stdout | trim != "Linger=yes"
+
+# /tmp on some workstations (sff) is a RAM-backed tmpfs with a per-user quota,
+# so agent scratch and worktrees left there eat memory. Scratch files go to
+# ~/tmp (TMPDIR, set by ai-tmux-ensure) and worktrees to ~/worktrees.
+- name: Ensure the scratch directory ~/tmp exists
+  ansible.builtin.file:
+    path: "{{ ansible_facts['env']['HOME'] }}/tmp"
+    state: directory
+    mode: "0700"
+
+- name: Ensure the worktree directory ~/worktrees exists
+  ansible.builtin.file:
+    path: "{{ ansible_facts['env']['HOME'] }}/worktrees"
+    state: directory
+    mode: "0755"
+
+# sff-tmp-cleanup removes stale known temporary files owned by you from /tmp
+# and scratch files older than 14 days from ~/tmp. It never removes registered
+# git worktrees, tmux sockets, or anything a tmux pane or process is using.
+# See sff-tmp-cleanup --help.
+- name: Deploy sff-tmp-cleanup
+  ansible.builtin.copy:
+    src: sff-tmp-cleanup
+    dest: "{{ ai_workstation_bin_dir | expanduser }}/sff-tmp-cleanup"
+    mode: "0755"
+
+- name: Run sff-tmp-cleanup on a timer
+  when:
+    - ai_workstation_tmp_cleanup_timer | bool
+    - ansible_facts["system"] == "Linux"
+    - ansible_facts["service_mgr"] == "systemd"
+  block:
+    - name: Ensure the systemd user unit directory exists
+      ansible.builtin.file:
+        path: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user"
+        state: directory
+        mode: "0755"
+
+    - name: Install the sff-tmp-cleanup service and timer
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/{{ item }}"
+        mode: "0644"
+      loop:
+        - sff-tmp-cleanup.service
+        - sff-tmp-cleanup.timer
+      notify: Reload systemd user units
+
+    - name: Flush handlers so the new units are known
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start the sff-tmp-cleanup timer
+      ansible.builtin.systemd_service:
+        name: sff-tmp-cleanup.timer
+        scope: user
+        enabled: true
+        state: started
+      when: not ansible_check_mode

@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+# Managed by Ansible: the ai_workstation role of https://github.com/grimwm/ansible
+#
+# sff-tmp-cleanup: prune stale temporary files that AI coding agents and build
+# tools leave in /tmp, and old scratch files in ~/tmp.
+#
+# /tmp on this workstation is a RAM-backed tmpfs with a per-user quota, so
+# forgotten agent scratch there eats memory. Standing rule: git worktrees go
+# under ~/worktrees/<repo>-<slug> and temporary files under ~/tmp
+# (TMPDIR=$HOME/tmp), never in /tmp. This script cleans up what still lands
+# in /tmp anyway.
+#
+# Usage: sff-tmp-cleanup [--dry-run] [--verbose]
+#   --dry-run   print what would be removed, remove nothing
+#   --verbose   also print every entry that is kept, with the reason
+#
+# Removed from /tmp (only entries directly in /tmp that you own):
+#   - known temporary and cache names of tools and agents (PATTERNS below),
+#     e.g. muse-*, pytest-of-*, changelog-test-*, quality-gate-*, tmp.*
+#   - extra shell globs from ~/.config/sff-tmp-cleanup/patterns, one per line
+#   - in the Claude Code scratch root claude-<uid>: its stale children only
+#     (per-project task output, and per-session scratchpads under s/)
+#   - /tmp/wt-* leftovers only when no repository registers them as a
+#     worktree, they hold no .git, and nothing in them changed for 7 days
+# Never removed:
+#   - anything owned by another user
+#   - sockets, pipes and devices (the tmux sockets are in /tmp/tmux-<uid>)
+#   - tmux-*, X11/ICE/font sockets and locks, ssh-agent, systemd, dbus, pulse
+#   - every registered git worktree of the repositories in
+#     ~/Documents/Repositories and of the checkouts in ~/worktrees, and
+#     anything inside or above one
+#   - any directory holding a linked worktree (a .git file)
+#   - the current directory of any tmux pane (tmux -L ai and the default
+#     server) or of any readable process, anything a process has open or
+#     mapped, and anything inside or above such a path
+#   - anything whose newest file changed within the grace window (24 hours
+#     in /tmp, 7 days for unregistered /tmp worktrees)
+# In ~/tmp every entry not changed for 14 days is removed, with the same
+# protections. ~/tmp itself is kept.
+#
+# Overrides, mainly for testing: SFF_TMP_CLEANUP_TMP, SFF_TMP_CLEANUP_HOME_TMP,
+# SFF_TMP_CLEANUP_REPO_DIR, SFF_TMP_CLEANUP_WORKTREES_DIR,
+# SFF_TMP_CLEANUP_GRACE_HOURS, SFF_TMP_CLEANUP_WT_GRACE_DAYS,
+# SFF_TMP_CLEANUP_HOME_KEEP_DAYS.
+set -euo pipefail
+shopt -s nullglob dotglob
+
+DRY_RUN=0
+VERBOSE=0
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run | -n) DRY_RUN=1 ;;
+    --verbose | -v) VERBOSE=1 ;;
+    -h | --help)
+      awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
+      exit 0
+      ;;
+    *)
+      echo "sff-tmp-cleanup: unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+TMP_DIR="${SFF_TMP_CLEANUP_TMP:-/tmp}"
+HOME_TMP="${SFF_TMP_CLEANUP_HOME_TMP:-$HOME/tmp}"
+REPO_DIR="${SFF_TMP_CLEANUP_REPO_DIR:-$HOME/Documents/Repositories}"
+WORKTREES_DIR="${SFF_TMP_CLEANUP_WORKTREES_DIR:-$HOME/worktrees}"
+GRACE_HOURS="${SFF_TMP_CLEANUP_GRACE_HOURS:-24}"
+WT_GRACE_DAYS="${SFF_TMP_CLEANUP_WT_GRACE_DAYS:-7}"
+HOME_KEEP_DAYS="${SFF_TMP_CLEANUP_HOME_KEEP_DAYS:-14}"
+UID_NUM="$(id -u)"
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/sff-tmp-cleanup/patterns"
+
+# Known temporary and cache names (shell globs on the name of the entry).
+PATTERNS=(
+  'claude-*' 'muse-*' 'tbh-linux-helper-payload-*'
+  'pytest-*' 'pytest_cache*' 'pymp-*' '.tmp*' 'tmp.*' 'tmp[[:alnum:]]*'
+  'go-build*' 'npm-*' 'tsx-*' 'bun-*' 'bunx-*' 'pip-*' 'cargo-*'
+  'node-compile-cache*' 'v8-compile-cache*' 'yarn-*' 'pnpm-*'
+  'playwright*' 'pw-artifacts*' 'puppeteer*'
+  'com.google.Chrome.*' '.com.google.Chrome.*'
+  'org.chromium.Chromium.*' '.org.chromium.Chromium.*'
+  'metro-*' 'jest_*' 'vitest*'
+  'changelog-test-*' 'quality-gate-*' '*-test-*' '*-test'
+  '__pycache__'
+)
+if [ -r "$CONFIG" ]; then
+  while IFS= read -r line; do
+    case "$line" in '' | '#'*) continue ;; esac
+    PATTERNS+=("$line")
+  done <"$CONFIG"
+fi
+
+# Names in /tmp that are never touched, whatever else matches.
+KEEP_PATTERNS=(
+  'tmux-*' '.X11-unix' '.X*-lock' '.ICE-unix' '.font-unix' '.XIM-unix'
+  'ssh-*' 'systemd-*' 'dbus-*' 'pulse-*' '.pulse*' 'snap.*'
+  '.s.PGSQL*' 'ksocket-*' 'gpg-*' 'keyring-*' 'wayland-*'
+  "claude-$UID_NUM" "claude-host-$UID_NUM"
+)
+
+now="$(date +%s)"
+grace_cutoff=$((now - GRACE_HOURS * 3600))
+wt_cutoff=$((now - WT_GRACE_DAYS * 86400))
+home_cutoff=$((now - HOME_KEEP_DAYS * 86400))
+
+removed=0
+removed_kb=0
+kept=0
+
+log() { printf '%s\n' "$*"; }
+keep() {
+  kept=$((kept + 1))
+  if [ "$VERBOSE" -eq 1 ]; then log "keep    $1 ($2)"; fi
+}
+
+# ---- live exclusion set -----------------------------------------------------
+declare -A PROTECT=()
+declare -a PROTECT_LIST=()
+
+protect() {
+  local p="${1% (deleted)}" r
+  case "$p" in /*) ;; *) return 0 ;; esac
+  # Also protect the resolved path, for panes in a symlinked worktree.
+  r="$(readlink -f -- "$p" 2>/dev/null || true)"
+  for p in "$p" "$r"; do
+    [ -n "$p" ] || continue
+    if [ -z "${PROTECT[$p]:-}" ]; then
+      PROTECT[$p]=1
+      PROTECT_LIST+=("$p")
+    fi
+  done
+}
+
+# Registered git worktrees of every repository checkout we know about.
+for repo in "$REPO_DIR"/* "$REPO_DIR"/*/.claude/worktrees/* "$WORKTREES_DIR"/*; do
+  [ -e "$repo/.git" ] || continue
+  while IFS= read -r wt; do protect "$wt"; done < <(
+    git -C "$repo" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' || true)
+done
+
+# Current directories of tmux panes, on the AI server and the default server.
+for sock in ai default; do
+  while IFS= read -r p; do protect "$p"; done < <(
+    tmux -L "$sock" list-panes -a -F '#{pane_current_path}' 2>/dev/null || true)
+done
+
+# Current directories, open files and mapped files of readable processes.
+for proc in /proc/[0-9]*; do
+  for link in "$proc/cwd" "$proc/root"; do
+    t="$(readlink -- "$link" 2>/dev/null || true)"
+    case "$t" in "$TMP_DIR"/* | "$HOME_TMP" | "$HOME_TMP"/*) protect "$t" ;; esac
+  done
+  for link in "$proc"/fd/*; do
+    t="$(readlink -- "$link" 2>/dev/null || true)"
+    case "$t" in "$TMP_DIR"/* | "$HOME_TMP" | "$HOME_TMP"/*) protect "$t" ;; esac
+  done
+  if [ -r "$proc/maps" ]; then
+    while IFS= read -r t; do protect "$t"; done < <(
+      awk -v a="$TMP_DIR/" -v b="$HOME_TMP/" '
+        { i = index($0, "/"); if (!i) next; p = substr($0, i)
+          if (index(p, a) == 1 || index(p, b) == 1) print p }' "$proc/maps" 2>/dev/null || true)
+  fi
+done
+
+# Why an entry is live, or nothing if it is not.
+live_reason() {
+  local e="$1" p t
+  if [ -n "${PROTECT[$e]:-}" ]; then
+    echo "in use or registered worktree"
+    return
+  fi
+  for p in "${PROTECT_LIST[@]}"; do
+    case "$p" in "$e"/*)
+      echo "contains live path $p"
+      return
+      ;;
+    esac
+    # Only a live path below the scan roots protects what is inside it; a
+    # pane sitting in $HOME or / must not protect all of ~/tmp or /tmp.
+    case "$p" in "$TMP_DIR"/?* | "$HOME_TMP"/?*)
+      case "$e" in "$p"/*)
+        echo "inside live path $p"
+        return
+        ;;
+      esac
+      ;;
+    esac
+  done
+  if [ -f "$e/.git" ]; then
+    echo "git worktree"
+    return
+  fi
+  if [ -L "$e" ]; then
+    t="$(readlink -f -- "$e" 2>/dev/null || true)"
+    if [ -n "$t" ] && [ -n "${PROTECT[$t]:-}" ]; then echo "symlink to live path"; fi
+  fi
+}
+
+matches_any() {
+  local name="$1" pat
+  shift
+  for pat in "$@"; do
+    [ -n "$pat" ] || continue
+    # shellcheck disable=SC2254
+    case "$name" in $pat) return 0 ;; esac
+  done
+  return 1
+}
+
+owned_by_me() {
+  [ "$(stat -c %u -- "$1" 2>/dev/null || echo -1)" = "$UID_NUM" ]
+}
+
+# Newest modification time in the entry (itself and everything below it).
+newest_mtime() {
+  local e="$1" m
+  if [ -L "$e" ] || [ ! -d "$e" ]; then
+    m="$(stat -c %Y -- "$e" 2>/dev/null || echo 0)"
+  else
+    m="$(find -P "$e" -printf '%T@\n' 2>/dev/null | cut -d. -f1 | sort -n | tail -1 || true)"
+  fi
+  echo "${m:-0}"
+}
+
+remove_entry() {
+  local e="$1" why="$2" kb
+  kb="$(du -sk -- "$e" 2>/dev/null | cut -f1 || true)"
+  kb="${kb:-0}"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    log "would remove $e (${kb}K, $why)"
+  elif rm -rf --one-file-system -- "$e"; then
+    log "removed $e (${kb}K, $why)"
+  else
+    log "failed  $e"
+    return 0
+  fi
+  removed=$((removed + 1))
+  removed_kb=$((removed_kb + kb))
+}
+
+# Consider one entry in /tmp. kind: temp | claude | worktree
+consider_tmp() {
+  local e="$1" kind="$2" name reason m
+  name="${e##*/}"
+  owned_by_me "$e" || return 0
+  if [ ! -L "$e" ] && [ ! -f "$e" ] && [ ! -d "$e" ]; then
+    keep "$e" "socket, pipe or device"
+    return 0
+  fi
+  if [ "$kind" != claude ] && matches_any "$name" "${KEEP_PATTERNS[@]}"; then
+    keep "$e" "protected name"
+    return 0
+  fi
+  reason="$(live_reason "$e")"
+  if [ -n "$reason" ]; then
+    keep "$e" "$reason"
+    return 0
+  fi
+  m="$(newest_mtime "$e")"
+  if [ "$kind" = worktree ]; then
+    if [ "$m" -ge "$wt_cutoff" ]; then
+      keep "$e" "unregistered worktree, changed within ${WT_GRACE_DAYS}d"
+      return 0
+    fi
+    remove_entry "$e" "unregistered /tmp worktree, idle > ${WT_GRACE_DAYS}d"
+    return 0
+  fi
+  if [ "$kind" = temp ] && ! matches_any "$name" "${PATTERNS[@]}"; then
+    keep "$e" "not a known temp pattern"
+    return 0
+  fi
+  if [ "$m" -ge "$grace_cutoff" ]; then
+    keep "$e" "changed within ${GRACE_HOURS}h"
+    return 0
+  fi
+  remove_entry "$e" "stale temp, idle > ${GRACE_HOURS}h"
+}
+
+if [ "$DRY_RUN" -eq 1 ]; then log "sff-tmp-cleanup: dry run, nothing is removed"; fi
+log "live paths protected: ${#PROTECT_LIST[@]}"
+
+# ---- /tmp -------------------------------------------------------------------
+if [ -d "$TMP_DIR" ]; then
+  for e in "$TMP_DIR"/*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    name="${e##*/}"
+    case "$name" in
+      "claude-$UID_NUM")
+        owned_by_me "$e" || continue
+        keep "$e" "Claude Code scratch root, only its stale children are pruned"
+        for c in "$e"/*; do
+          [ -e "$c" ] || [ -L "$c" ] || continue
+          if [ "${c##*/}" = s ] && [ -d "$c" ] && [ ! -L "$c" ]; then
+            for s in "$c"/*; do
+              [ -e "$s" ] || [ -L "$s" ] || continue
+              consider_tmp "$s" claude
+            done
+          else
+            consider_tmp "$c" claude
+          fi
+        done
+        ;;
+      wt-*)
+        if [ -d "$e" ] && [ ! -L "$e" ]; then
+          consider_tmp "$e" worktree
+        else
+          consider_tmp "$e" temp
+        fi
+        ;;
+      *) consider_tmp "$e" temp ;;
+    esac
+  done
+fi
+
+# ---- ~/tmp ------------------------------------------------------------------
+if [ -d "$HOME_TMP" ] && [ "$HOME_TMP" != "$HOME" ] && [ "$HOME_TMP" != / ]; then
+  for e in "$HOME_TMP"/*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    owned_by_me "$e" || continue
+    if [ ! -L "$e" ] && [ ! -f "$e" ] && [ ! -d "$e" ]; then
+      keep "$e" "socket, pipe or device"
+      continue
+    fi
+    reason="$(live_reason "$e")"
+    if [ -n "$reason" ]; then
+      keep "$e" "$reason"
+      continue
+    fi
+    m="$(newest_mtime "$e")"
+    if [ "$m" -ge "$home_cutoff" ]; then
+      keep "$e" "changed within ${HOME_KEEP_DAYS}d"
+      continue
+    fi
+    remove_entry "$e" "~/tmp scratch, idle > ${HOME_KEEP_DAYS}d"
+  done
+fi
+
+verb="removed"
+[ "$DRY_RUN" -eq 0 ] || verb="would remove"
+log "sff-tmp-cleanup: $verb $removed entries (${removed_kb}K), kept $kept"

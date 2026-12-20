@@ -18,6 +18,10 @@
 # the log was started; the first run of this script on a later day starts a new
 # file. Logs not written to for 14 days are deleted.
 #
+# It also makes sure ~/tmp and ~/worktrees exist and points TMPDIR at ~/tmp,
+# both for itself and in the global environment of the AI tmux server, so new
+# panes write temporary files to ~/tmp instead of /tmp.
+#
 # Safe to run at any time: when the session already exists no window is
 # created, a pane that is already logged is left alone, and no keys are ever
 # sent to a pane.
@@ -33,6 +37,13 @@ LOG_KEEP_DAYS=14
 LOG_WINDOWS="claude muse shell"
 REPO_DIR="${AI_TMUX_REPO_DIR:-{% if ai_workstation_repo_dir | length > 0 %}{{ ai_workstation_repo_dir | expanduser }}{% else %}$HOME/Documents/Repositories{% endif %}}"
 mkdir -p "$REPO_DIR"
+
+# Scratch files and git worktrees belong on /home, not in /tmp: /tmp is a
+# RAM-backed tmpfs with a per-user quota. ~/tmp is the temporary directory
+# (TMPDIR) and ~/worktrees holds agent worktrees (~/worktrees/<repo>-<slug>).
+mkdir -p "$HOME/tmp" "$HOME/worktrees"
+chmod 700 "$HOME/tmp"
+export TMPDIR="$HOME/tmp"
 
 ai_tmux() {
   tmux -L "$SOCKET" "$@"
@@ -75,6 +86,10 @@ fi
 # one, so a small terminal that attaches does not shrink the panes of the
 # larger terminals already attached.
 ai_tmux set-option -g window-size largest
+
+# New panes inherit the server's global environment, so give it TMPDIR too.
+# Panes that are already running keep the environment they started with.
+ai_tmux set-environment -g TMPDIR "$HOME/tmp"
 
 # Persistent logs. pipe-pane -o toggles: run on a pane that already has a pipe
 # it would close it. So a pipe is only started on a pane without one, or to
