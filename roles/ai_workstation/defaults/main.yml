@@ -41,3 +41,8 @@ ai_workstation_cloudflared_ssh_tunnel_token: ""
 # Let the user's systemd services (the tunnel, the AI tmux restore) start at
 # boot and keep running after logout.
 ai_workstation_enable_linger: true  ## Enable lingering for this user so user services survive logout and start at boot
+
+# ~/tmp (scratch, TMPDIR) and ~/worktrees are created with the AI helpers, and
+# sff-tmp-cleanup is deployed. On Linux with systemd a user timer runs it every
+# 6 hours.
+ai_workstation_tmp_cleanup_timer: true  ## Run sff-tmp-cleanup every 6 hours from a systemd user timer (Linux)

@@ -155,6 +155,9 @@ signed in by you; the role does not manage them.
 | `~/.local/bin/ai-watch` | Opens a watch-only view of that server: a linked session with a keystroke guard, so nothing you type, paste or click reaches a pane. `ai-watch --rw` is the normal, writable attach. |
 | `~/.local/bin/ai-watch-relay` | Part of `ai-watch`'s keystroke guard, not run by hand: it passes your terminal's input to the watching tmux client and drops every bracketed paste on the way. Needs `python3`. |
 | `~/.local/bin/ai-log` | Opens the saved output of the `claude`, `muse` or `shell` window in `less`. |
+| `~/tmp`, `~/worktrees` | Scratch directory (mode 0700) and agent worktree directory. `ai-tmux-ensure` creates them and sets `TMPDIR=~/tmp`, also in the global environment of `tmux -L ai`, so new panes keep temporary files out of `/tmp`. |
+| `~/.local/bin/sff-tmp-cleanup` | Removes stale temporary files owned by you from `/tmp` (known tool and agent temp names idle for more than 24 hours) and scratch files idle for more than 14 days from `~/tmp`. It never removes registered git worktrees, tmux sockets, or anything a tmux pane or process is using. `--dry-run` shows what it would remove. |
+| `~/.config/systemd/user/sff-tmp-cleanup.timer` | Runs `sff-tmp-cleanup` every 6 hours (Linux with systemd; disable with `ai_workstation_tmp_cleanup_timer=false`). |
 | `~/.config/systemd/user/ai-tmux.service` | Runs `ai-tmux-ensure` once at boot (Linux with systemd). |
 | `~/.local/bin/cloudflared` | Cloudflare's tunnel client, pinned by `ai_workstation_cloudflared_version` and checked against its SHA-256 digest. An existing install of the same version is left alone. |
 | `~/.config/systemd/user/cloudflared-ssh.service` | Runs `cloudflared tunnel run` with the token read from a private file. Enabled and started only once that file exists. |
@@ -278,9 +281,9 @@ after the branch is merged:
 ```bash
 cd ~/Documents/Repositories/<repo>
 git fetch origin
-git worktree add /tmp/wt-<repo>-<topic> -b <branch> origin/main
-# ... work, commit and push from /tmp/wt-<repo>-<topic> ...
-git worktree remove /tmp/wt-<repo>-<topic>
+git worktree add ~/worktrees/<repo>-<topic> -b <branch> origin/main
+# ... work, commit and push from ~/worktrees/<repo>-<topic> ...
+git worktree remove ~/worktrees/<repo>-<topic>
 ```
 
 ### Remote SSH through Cloudflare Tunnel and Access
