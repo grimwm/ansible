@@ -3,6 +3,13 @@
 # Every setting can be overridden from the environment, so a second, isolated stack can run beside
 # the live one (see "A separate test stack" in README.md).
 
+# Settings recorded at provisioning (for example a custom KasmVNC directory). They only
+# fill in what the environment does not set.
+_ai_browser_defaults="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/ai-browser.defaults"
+# shellcheck source=/dev/null
+[ ! -r "$_ai_browser_defaults" ] || . "$_ai_browser_defaults"
+unset _ai_browser_defaults
+
 LIVE_DISPLAY=:99
 export AI_BROWSER_DISPLAY="${AI_BROWSER_DISPLAY:-$LIVE_DISPLAY}"
 export AI_BROWSER_PORT="${AI_BROWSER_PORT:-6080}"             # viewer (the tunnel points here)

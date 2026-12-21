@@ -307,7 +307,7 @@ make provision ARGS="-e ai_workstation_ai_browser=true --tags ai-workstation"
 
 Provisioning never starts, stops or restarts a running browser. Everything
 listens on `127.0.0.1` only; remote viewing goes through a tunnel and an access
-policy set up outside this repository. The stack needs `node`, `python3`,
+policy set up outside this repository. The stack needs `node` 22 or later, `python3`,
 `google-chrome`, `rpm2cpio` and `cpio`, and is written for Linux on x86_64.
 How to use it, and how the viewer behaves, is in
 [`roles/ai_workstation/files/ai-browser/README.md`](roles/ai_workstation/files/ai-browser/README.md).

@@ -43,6 +43,24 @@
     - status
     - install-kasmvnc
 
+# The runtime commands default to ~/.local/opt/kasmvnc. When another directory is
+# configured, record it next to the scripts, which read it unless the environment
+# sets AI_BROWSER_KASMVNC.
+- name: Record a custom KasmVNC directory for the AI browser commands
+  ansible.builtin.copy:
+    dest: "{{ ai_workstation_ai_browser_dir | expanduser }}/ai-browser.defaults"
+    mode: "0644"
+    content: |
+      # Written by the ai_workstation role. The KasmVNC directory chosen at provisioning.
+      AI_BROWSER_KASMVNC="${AI_BROWSER_KASMVNC:-{{ ai_workstation_ai_browser_kasmvnc_dir | expanduser }}}"
+  when: ai_workstation_ai_browser_kasmvnc_dir | expanduser != (ansible_facts["env"]["HOME"] ~ "/.local/opt/kasmvnc")
+
+- name: Remove the recorded KasmVNC directory when the default is used
+  ansible.builtin.file:
+    path: "{{ ai_workstation_ai_browser_dir | expanduser }}/ai-browser.defaults"
+    state: absent
+  when: ai_workstation_ai_browser_kasmvnc_dir | expanduser == (ansible_facts["env"]["HOME"] ~ "/.local/opt/kasmvnc")
+
 - name: Deploy ai-browser-shot
   ansible.builtin.copy:
     src: ai-browser-shot
@@ -80,8 +98,8 @@
         mode: "0755"
 
     - name: Install the AI browser service unit
-      ansible.builtin.copy:
-        src: ai-browser/ai-browser.service
+      ansible.builtin.template:
+        src: ai-browser.service.j2
         dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/ai-browser.service"
         mode: "0644"
       notify: Reload systemd user units
@@ -97,3 +115,20 @@
         scope: user
         enabled: "{{ ai_workstation_ai_browser_boot_service | bool }}"
       when: not ansible_check_mode
+
+    # A user service starts at boot only when lingering is on for this user.
+    - name: Check whether lingering is enabled for this user
+      ansible.builtin.command: "loginctl show-user {{ ansible_facts['user_id'] }} --property=Linger"
+      register: ai_workstation_ai_browser_linger
+      changed_when: false
+      when:
+        - ai_workstation_ai_browser_boot_service | bool
+        - ai_workstation_enable_linger | bool
+
+    - name: Let the AI browser start at boot and outlive logout
+      ansible.builtin.command: "loginctl enable-linger {{ ansible_facts['user_id'] }}"
+      changed_when: true
+      when:
+        - ai_workstation_ai_browser_boot_service | bool
+        - ai_workstation_enable_linger | bool
+        - ai_workstation_ai_browser_linger.stdout | default("") | trim != "Linger=yes"

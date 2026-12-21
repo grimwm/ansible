@@ -67,6 +67,7 @@ test: ## Test the AI tmux helpers on a throwaway tmux server (needs tmux and pyt
 # The AI browser viewer tests need only Node.js (node --test); the end-to-end
 # check in the same folder needs KasmVNC, Chrome and Playwright and is run by hand.
 test-ai-browser: ## Test the AI browser viewer scripts (needs node)
+	mkdir -p "$$HOME/tmp"
 	TMPDIR="$$HOME/tmp" node --test roles/ai_workstation/tests/ai-browser/*.test.js
 
 provision: ## Provision this machine

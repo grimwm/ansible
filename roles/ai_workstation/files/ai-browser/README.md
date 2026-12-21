@@ -60,7 +60,7 @@ ai-browser-install-kasmvnc
 agents can look at the screen without a viewer. It only reads the display.
 
 The scripts find each other and `web/` next to themselves, so keep the folder
-together. It needs `node`, `python3`, `google-chrome`, `rpm2cpio` and `cpio`.
+together. It needs `node` 22 or later (the proxy uses the global `WebSocket`), `python3`, `google-chrome`, `rpm2cpio` and `cpio`.
 `ai-browser.service` is an optional systemd user unit that starts it at boot.
 
 KasmVNC goes into `~/.local/opt/kasmvnc-<version>`, unpacked from the official
@@ -209,4 +209,4 @@ reached the remote page. It covers read-only (including input sent straight to
 the server), taking over and handing back, reloads and new tabs, every gesture
 above, typing, paste and resizing, the phone layout with and without agents, text
 selection, and that the proxy refuses all of it while read-only. It kills and restarts
-the test proxy once. `make test` runs the smaller tests, which need only Node.js.
+the test proxy once. `make test-ai-browser` runs the smaller tests, which need only Node.js.
