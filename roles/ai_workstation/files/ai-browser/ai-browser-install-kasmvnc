@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Install KasmVNC for this user only, without root.
+#
+#   ai-browser-install-kasmvnc [file.rpm]     downloads the release if no file is given
+#
+# The official RPM cannot be installed with dnf here: it replaces TigerVNC's server package, which
+# other displays on this machine use. Unpacking it into a folder avoids that. Its programs are
+# called Xvnc and vncconfig like TigerVNC's, so this folder must never be added to PATH.
+set -euo pipefail
+VERSION=1.5.2
+RPM="kasmvncserver_fedora_43_${VERSION}_x86_64.rpm"
+SHA256=23daddfa48128a199e0242f72276e00de06615a0a141f257399b3ebc1ccfc6cd
+DEST="${AI_BROWSER_KASMVNC:-$HOME/.local/opt/kasmvnc}"   # a link to the version in use
+
+target="$DEST-$VERSION"
+if [ ! -x "$target/usr/bin/Xvnc" ]; then
+  [ ! -e "$target" ] || { echo "$target exists but is incomplete; move it away first" >&2; exit 1; }
+  mkdir -p "$(dirname "$DEST")"
+  # Download and unpack next to the target: not in /tmp (SR-39), and the final mv is one step.
+  work="$(mktemp -d "$target.XXXXXX")"
+  trap 'rm -rf "$work"' EXIT
+  file="${1:-}"
+  if [ -z "$file" ]; then
+    file="$work/$RPM"
+    curl -fL --proto '=https' -o "$file" "https://github.com/kasmtech/KasmVNC/releases/download/v$VERSION/$RPM"
+  fi
+  echo "$SHA256  $file" | sha256sum -c --quiet
+  mkdir "$work/root"
+  rpm2cpio "$file" | (cd "$work/root" && cpio -idm --quiet --no-absolute-filenames)
+  missing="$(ldd "$work/root/usr/bin/Xvnc" | grep 'not found' || true)"
+  [ -z "$missing" ] || { echo "KasmVNC needs libraries this system does not have:" >&2; echo "$missing" >&2; exit 1; }
+  mv "$work/root" "$target"
+fi
+if [ -e "$DEST" ] && [ ! -L "$DEST" ]; then echo "$DEST exists and is not a link; move it away first" >&2; exit 1; fi
+ln -sfn "$(basename "$target")" "$DEST"
+echo "KasmVNC $VERSION is in $target, linked from $DEST"

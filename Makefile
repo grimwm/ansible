@@ -20,7 +20,7 @@ PYTHON ?= python3
 LINT_VENV := .venv-lint
 LINT_STAMP := $(LINT_VENV)/.ansible-lint-$(ANSIBLE_LINT_VERSION)
 
-.PHONY: help vars tags lint test provision provision-dev
+.PHONY: help vars tags lint test test-ai-browser provision provision-dev
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -63,6 +63,11 @@ lint: $(LINT_STAMP) ## Lint the playbook and roles (installs a pinned ansible-li
 
 test: ## Test the AI tmux helpers on a throwaway tmux server (needs tmux and python3)
 	$(PYTHON) roles/ai_workstation/tests/test_ai_tmux.py
+
+# The AI browser viewer tests need only Node.js (node --test); the end-to-end
+# check in the same folder needs KasmVNC, Chrome and Playwright and is run by hand.
+test-ai-browser: ## Test the AI browser viewer scripts (needs node)
+	TMPDIR="$$HOME/tmp" node --test roles/ai_workstation/tests/ai-browser/*.test.js
 
 provision: ## Provision this machine
 	$(PLAYBOOK) $(BECOME_FLAG) $(ARGS)

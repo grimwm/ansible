@@ -1,0 +1,338 @@
+#!/usr/bin/env node
+// ai-browser-proxy: the front door of the AI browser viewer, on 127.0.0.1 only.
+//
+//   /            the viewer page (web/): the Take over bar around KasmVNC's own client
+//   /kasm/       KasmVNC's web client, served unmodified from its install folder
+//   /websockify  the screen: a WebSocket passed on to the KasmVNC server
+//   /api/mode    GET the mode, POST {"mode": "interactive" | "viewonly"} to switch it
+//   /api/layout     POST {"layout": "mobile" | "desktop", "width": 412}: the toggle of a phone
+//   /api/selection  POST {"action": "word", ...}: text selection and the clipboard of a phone
+//
+// Mouse and keyboard are refused by the KasmVNC server while read-only, not here: see
+// ai-browser-control.js. The last two go to Chrome instead, so this proxy refuses them itself.
+//
+// The server also wants a password. ai-browser-start makes a random one and this proxy adds it to
+// each connection, so the person watching signs in only once (at Cloudflare Access), while web
+// pages open in the AI browser and other programs on this machine cannot connect to the server.
+//
+// Settings come from ai-browser-env.sh. Start this with ai-browser-start, not by hand.
+'use strict';
+const http = require('http');
+const net = require('net');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { execFile } = require('child_process');
+const { ViewerControl, NotInControl } = require('./ai-browser-control.js');
+const { Chrome } = require('./ai-browser-chrome.js');
+const { ViewerLayout, parseLayout, TICK_MS } = require('./ai-browser-layout.js');
+const { RemoteSelection, RequestError } = require('./ai-browser-selection.js');
+
+const HOST = '127.0.0.1';
+const PORT = Number(process.env.AI_BROWSER_PORT);
+const VNC_PORT = Number(process.env.AI_BROWSER_VNC_PORT);
+const CDP_PORT = Number(process.env.AI_BROWSER_CDP_PORT);
+const DISPLAY = process.env.AI_BROWSER_DISPLAY;
+const STATE = process.env.AI_BROWSER_STATE;
+const KASMVNC = process.env.AI_BROWSER_KASMVNC;
+// Control ends by itself when no viewer has been connected for this long, so closing the tab
+// without Hand back does not leave the browser open to input. Long enough to fetch a login code
+// from another app.
+const ABANDONED_MS = Number(process.env.AI_BROWSER_ABANDONED_MS || 5 * 60 * 1000);
+
+for (const [name, value] of Object.entries({ PORT, VNC_PORT, CDP_PORT, DISPLAY, STATE, KASMVNC })) {
+  if (!value) { console.error('AI_BROWSER_' + name + ' is not set; run ai-browser-start'); process.exit(2); }
+}
+
+const SITES = [
+  { prefix: '/kasm/', root: path.join(KASMVNC, 'usr/share/kasmvnc/www') },
+  { prefix: '/', root: path.join(__dirname, 'web') },
+];
+const VNC_USER = 'viewer';
+const PASSWORD_FILE = path.join(STATE, 'kasmvnc', 'password');
+const MODE_FILE = path.join(STATE, 'vnc-mode');
+const LAST_DONE_FILE = path.join(STATE, 'last-done.json');
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+// ---------- KasmVNC server ----------
+
+// Always KasmVNC's own vncconfig, by full path: TigerVNC installs a program with the same name.
+function vncconfig(...args) {
+  return new Promise((resolve, reject) => {
+    execFile(path.join(KASMVNC, 'usr/bin/vncconfig'), ['-display', DISPLAY, ...args], { timeout: 5000 }, (err, stdout, stderr) => {
+      if (err) reject(new Error(stderr.trim() || err.message));
+      else resolve(stdout.trim());
+    });
+  });
+}
+
+// Opens a WebSocket to the KasmVNC server. Only the headers it needs are sent: the browser's
+// Cloudflare cookies are none of its business and would overflow its 4 KB header buffer.
+function connectVnc({ key, protocol }) {
+  const password = fs.readFileSync(PASSWORD_FILE, 'utf8').trim();
+  const socket = net.connect(VNC_PORT, HOST);
+  socket.setNoDelay(true);
+  socket.write([
+    'GET /websockify HTTP/1.1',
+    'Host: ' + HOST + ':' + VNC_PORT,
+    'Origin: http://' + HOST + ':' + VNC_PORT,
+    'Upgrade: websocket',
+    'Connection: Upgrade',
+    'Sec-WebSocket-Version: 13',
+    'Sec-WebSocket-Key: ' + key,
+    ...(protocol ? ['Sec-WebSocket-Protocol: ' + protocol] : []),
+    'Authorization: Basic ' + Buffer.from(VNC_USER + ':' + password).toString('base64'),
+    '', '',
+  ].join('\r\n'));
+  return socket;
+}
+
+// Releases a mouse button that a viewer left pressed, for example by losing its connection during
+// a drag. KasmVNC releases keys when a viewer disconnects, but not buttons. This connects as a
+// viewer and sends a pointer message with no button pressed.
+function releasePointer() {
+  const frame = (bytes) => { // a WebSocket frame under 126 bytes, masked with zeros
+    const body = Buffer.from(bytes);
+    return Buffer.concat([Buffer.from([0x82, 0x80 | body.length, 0, 0, 0, 0]), body]);
+  };
+  return new Promise((resolve, reject) => {
+    const socket = connectVnc({ key: crypto.randomBytes(16).toString('base64'), protocol: 'binary' });
+    const finish = (err) => { clearTimeout(timer); socket.destroy(); if (err) reject(err); else resolve(); };
+    const timer = setTimeout(() => finish(new Error('no answer from KasmVNC')), 3000);
+    let received = Buffer.alloc(0), sent = false;
+    socket.on('error', finish);
+    socket.on('close', () => finish(new Error('KasmVNC closed the connection')));
+    socket.on('data', (chunk) => {
+      received = Buffer.concat([received, chunk]);
+      if (!sent && received.includes('\r\n\r\n')) {
+        if (!received.toString('latin1').startsWith('HTTP/1.1 101')) { finish(new Error('KasmVNC refused the connection')); return; }
+        sent = true;
+        // RFB: version, security type None, shared session, then the pointer message at 0,0.
+        for (const bytes of [Buffer.from('RFB 003.008\n'), [1], [1], [5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]) socket.write(frame(bytes));
+        // The server does not answer a pointer message; give it a moment to handle it.
+        setTimeout(() => finish(), 200);
+      }
+    });
+  });
+}
+
+// ---------- Mode ----------
+
+const viewers = new Set(); // functions that disconnect one viewer each
+let lastViewerAt = Date.now();
+
+function readLastDone() {
+  try { return JSON.parse(fs.readFileSync(LAST_DONE_FILE, 'utf8')); } catch (e) { return null; }
+}
+
+// Agents read these files: vnc-mode to see who is in control, last-done.json to learn that the
+// person has finished. They are output only; editing them does not change the mode.
+function saveMode(mode, endedBy) {
+  writeWhole(MODE_FILE, mode + '\n');
+  if (endedBy) writeWhole(LAST_DONE_FILE, JSON.stringify({ at: new Date().toISOString(), mode, source: endedBy }, null, 2) + '\n');
+}
+
+// Replaces a file in one step, so that nobody reads half of it.
+function writeWhole(file, text) {
+  fs.writeFileSync(file + '.new', text, { mode: 0o600 });
+  fs.renameSync(file + '.new', file);
+}
+
+const control = new ViewerControl({
+  setParam: (name, value) => vncconfig('-set', name + '=' + value),
+  getParam: (name) => vncconfig('-get', name),
+  dropViewers: () => { for (const disconnect of [...viewers]) disconnect(); },
+  releasePointer,
+  save: saveMode,
+  log,
+});
+
+setInterval(() => {
+  if (viewers.size) lastViewerAt = Date.now();
+  else if (control.mode === 'interactive' && Date.now() - lastViewerAt > ABANDONED_MS) {
+    log('nobody is watching any more: back to read-only');
+    control.setMode('viewonly', 'abandoned').catch((e) => log(e.message));
+  } else control.retryLock().catch(() => {}); // logged when it first failed
+}, Math.min(5000, ABANDONED_MS)).unref();
+
+// ---------- Phone layout and text selection ----------
+
+const chrome = new Chrome({ port: CDP_PORT });
+const layout = new ViewerLayout({ chrome, inControl: () => control.mode === 'interactive', log });
+const selection = new RemoteSelection({ chrome });
+setInterval(() => layout.tick(), TICK_MS).unref();
+
+// ---------- HTTP ----------
+
+// KasmVNC's own server sends the first two; they let its client use threads. The viewer page
+// frames that client, so nobody else may frame either of them (clickjacking).
+const PAGE_HEADERS = {
+  'cross-origin-opener-policy': 'same-origin',
+  'cross-origin-embedder-policy': 'require-corp',
+  'cross-origin-resource-policy': 'same-origin',
+  'content-security-policy': "frame-ancestors 'self'",
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+};
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.ico': 'image/x-icon',
+  '.woff': 'font/woff', '.ttf': 'font/ttf', '.oga': 'audio/ogg', '.mp3': 'audio/mpeg', '.wasm': 'application/wasm',
+};
+
+// A site can point its own name at 127.0.0.1, and a browser on this machine would then treat the
+// viewer as part of that site (DNS rebinding). Such a request names the site with our port. Requests
+// through the tunnel name the viewer without a port, and local ones use a loopback name.
+function trustedHost(req) {
+  const [, name, port] = /^([^:]+)(:\d+)?$/.exec(req.headers.host || '') || [];
+  return !!name && (!port || name === '127.0.0.1' || name.toLowerCase() === 'localhost');
+}
+
+// A page on another site must not be able to switch the mode or open the screen.
+function sameOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // not a browser page (curl, ai-browser-start)
+  try { return new URL(origin).host === (req.headers.host || '').toLowerCase(); } catch (e) { return false; }
+}
+
+function send(res, status, body, headers = {}) {
+  const isJson = typeof body === 'object';
+  res.writeHead(status, { ...PAGE_HEADERS, 'content-type': isJson ? 'application/json' : 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...headers });
+  res.end(isJson ? JSON.stringify(body) : body);
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.setEncoding('utf8'); // or a letter that is split between two chunks breaks
+    req.on('data', (chunk) => { body += chunk; if (body.length > limit) { reject(new Error('too large')); req.destroy(); } });
+    req.on('end', () => resolve(body));
+    req.on('error', reject);
+  });
+}
+
+const modeReply = () => ({ mode: control.mode, lastDone: readLastDone(), layout: layout.state });
+
+async function handleMode(req, res) {
+  if (req.method === 'GET') { send(res, 200, modeReply()); return; }
+  if (req.method !== 'POST') { send(res, 405, 'method not allowed', { allow: 'GET, POST' }); return; }
+  if (!sameOrigin(req)) { send(res, 403, { error: 'cross-origin request refused' }); return; }
+  let mode;
+  try { mode = JSON.parse(await readBody(req, 1024)).mode; } catch (e) { send(res, 400, { error: 'invalid request' }); return; }
+  if (mode !== 'interactive' && mode !== 'viewonly') { send(res, 400, { error: 'mode must be interactive or viewonly' }); return; }
+  lastViewerAt = Date.now();
+  try {
+    await control.setMode(mode, req.headers.origin ? 'viewer-button' : 'command');
+    log('mode is now', control.mode);
+    send(res, 200, modeReply());
+  } catch (e) {
+    log('mode switch failed:', e.message);
+    send(res, 500, { error: e.message, ...modeReply() });
+  }
+}
+
+// A request that changes the remote page through Chrome. task(body) returns the reply.
+async function handleInControl(req, res, task) {
+  if (req.method !== 'POST') { send(res, 405, 'method not allowed', { allow: 'POST' }); return; }
+  if (!sameOrigin(req)) { send(res, 403, { error: 'cross-origin request refused' }); return; }
+  try {
+    let body;
+    try { body = JSON.parse(await readBody(req, 1024 * 1024)); } catch (e) { throw new RequestError(400, 'invalid request'); }
+    send(res, 200, await control.whileInControl(() => task(body)));
+  } catch (e) {
+    const status = e instanceof NotInControl ? 403 : e instanceof RequestError ? e.status : 502;
+    if (status === 502) log(req.url.split('?')[0], 'failed:', e.message);
+    send(res, status, { error: e.message, ...modeReply() });
+  }
+}
+
+async function switchLayout(body) {
+  const wanted = parseLayout(body);
+  if (!wanted) throw new RequestError(400, 'layout must be mobile, with a width, or desktop');
+  if (!layout.hasViewer) throw new RequestError(409, 'no viewer is connected');
+  await layout.set(wanted);
+  return modeReply();
+}
+
+function serveFile(req, res, urlPath) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') { send(res, 405, 'method not allowed', { allow: 'GET, HEAD' }); return; }
+  const site = SITES.find((s) => urlPath.startsWith(s.prefix));
+  const file = path.resolve(site.root, './' + (urlPath.slice(site.prefix.length) || 'index.html'));
+  if (!file.startsWith(site.root + path.sep)) { send(res, 403, 'forbidden'); return; }
+  fs.stat(file, (err, stat) => {
+    if (err || !stat.isFile()) { send(res, 404, 'not found'); return; }
+    res.writeHead(200, {
+      ...PAGE_HEADERS,
+      'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
+      'content-length': stat.size,
+      // KasmVNC's asset names contain a content hash. Everything else must be current after an update.
+      'cache-control': urlPath.startsWith('/kasm/assets/') ? 'private, max-age=31536000, immutable' : 'no-store',
+    });
+    if (req.method === 'HEAD') res.end();
+    else fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
+  });
+}
+
+const server = http.createServer((req, res) => {
+  // A request must never stop the proxy: nothing would be left to end a takeover.
+  try { route(req, res); } catch (e) { log('request failed:', e.message); if (!res.headersSent) send(res, 500, 'error'); else res.destroy(); }
+});
+
+function route(req, res) {
+  let urlPath;
+  try { urlPath = decodeURIComponent(req.url.split('?')[0]); } catch (e) { send(res, 400, 'bad request'); return; }
+  // A request can also name a whole address or just "*", and fs throws on a NUL byte.
+  if (!urlPath.startsWith('/') || urlPath.includes('\0')) { send(res, 400, 'bad request'); return; }
+  if (!trustedHost(req)) { send(res, 403, 'unknown host'); return; }
+  if (urlPath === '/healthz') send(res, 200, 'ok');
+  else if (urlPath === '/api/mode') handleMode(req, res).catch((e) => { log(e.message); res.destroy(); });
+  else if (urlPath === '/api/layout') handleInControl(req, res, switchLayout).catch((e) => { log(e.message); res.destroy(); });
+  else if (urlPath === '/api/selection') handleInControl(req, res, (body) => selection.run(body)).catch((e) => { log(e.message); res.destroy(); });
+  else serveFile(req, res, urlPath);
+}
+
+server.on('upgrade', async (req, socket, head) => {
+  const refuse = (status) => socket.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+  socket.on('error', () => socket.destroy());
+  if (req.url.split('?')[0] !== '/websockify') { refuse('404 Not Found'); return; }
+  if (!trustedHost(req) || !sameOrigin(req)) { refuse('403 Forbidden'); return; }
+  const key = req.headers['sec-websocket-key'];
+  const protocol = req.headers['sec-websocket-protocol'];
+  if (!/^[A-Za-z0-9+/]{22}==$/.test(key || '')) { refuse('400 Bad Request'); return; }
+
+  // The viewer page says in the address whether it runs on a phone. A connection that says nothing
+  // leaves the layout alone.
+  const wanted = parseLayout(Object.fromEntries(new URLSearchParams(req.url.split('?')[1])));
+
+  const connect = () => {
+    if (socket.destroyed) return;
+    let upstream;
+    try { upstream = connectVnc({ key, protocol }); } catch (e) { log('viewer refused:', e.message); refuse('502 Bad Gateway'); return; }
+    const leaveLayout = wanted ? layout.join(wanted) : () => {};
+    const disconnect = () => { viewers.delete(disconnect); leaveLayout(); socket.destroy(); upstream.destroy(); };
+    viewers.add(disconnect);
+    for (const s of [socket, upstream]) { s.on('error', disconnect); s.on('close', disconnect); }
+    socket.setNoDelay(true);
+    if (head.length) upstream.write(head);
+    socket.pipe(upstream);
+    upstream.pipe(socket);
+  };
+  if (!await control.admitViewer(connect)) { log('viewer refused: read-only is not confirmed'); refuse('503 Service Unavailable'); }
+});
+
+// Stopping ends a takeover: nobody would be left to end it, and vnc-mode must not claim it goes on.
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.once(signal, () => {
+    setTimeout(() => process.exit(1), 4000).unref();
+    const wasInteractive = control.mode === 'interactive';
+    control.setMode('viewonly', wasInteractive ? 'stopped' : null)
+      .catch((e) => { log('stopping without confirming read-only:', e.message); try { saveMode('viewonly', null); } catch (err) { log(err.message); } })
+      .then(() => process.exit(0));
+  });
+}
+
+// Serve only after input is known to be off: the server may still be accepting it if an earlier
+// proxy stopped while someone was in control.
+control.lock()
+  .then(() => log('input is off'), (e) => log('viewers are blocked until KasmVNC answers:', e.message))
+  .then(() => server.listen(PORT, HOST, () => log('listening on ' + HOST + ':' + PORT)));

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Stop the AI browser and its viewer. The Chrome profile is kept, and Chrome gets time to close by
+# itself so that its tabs and sign-ins come back with the next ai-browser-start.
+set -euo pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+. "$HERE/ai-browser-env.sh"
+
+failed=0
+stop() { stop_all "$1" "$2" || { echo "ai-browser-stop: $3 is still running" >&2; failed=1; }; }
+stop proxy_pids 5 "the viewer"
+stop watcher_pids 5 "the fit watcher"
+stop chrome_pids 20 "Chrome"
+# Taking the screen away would crash a Chrome that is still saving its profile.
+[ "$failed" = 1 ] || stop kasmvnc_pids 10 "KasmVNC"
+"$HERE/ai-browser-status"
+exit "$failed"
