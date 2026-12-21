@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>AI browser</title>
+  <!-- resizes-content: the phone keyboard shrinks this page instead of covering it, so the remote
+       browser shrinks too and scrolls the focused field into view, as a phone browser does.
+       Zooming stays allowed: pinch magnifies the picture. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#18181c">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="viewer.css">
+</head>
+<body data-mode="viewonly" data-connection="connecting">
+  <main id="stage">
+    <iframe id="screen" title="Remote browser" allow="clipboard-read; clipboard-write; autoplay; fullscreen"></iframe>
+    <!-- Covers the screen while watching, so a touch explains itself instead of doing nothing. -->
+    <div id="shield"></div>
+    <div id="handle-start" class="handle" hidden></div>
+    <div id="handle-end" class="handle" hidden></div>
+    <div id="selection-menu" role="toolbar" aria-label="Selected text" hidden>
+      <button type="button" data-action="copy">Copy</button>
+      <button type="button" data-action="cut">Cut</button>
+      <button type="button" data-action="paste">Paste</button>
+      <button type="button" data-action="selectall">Select all</button>
+    </div>
+    <p id="overlay" role="status">Connecting…</p>
+    <p id="notice" role="status"></p>
+  </main>
+  <footer id="bar" role="toolbar" aria-label="Viewer controls">
+    <p id="status" role="status"><span id="status-text">Read only</span></p>
+    <button type="button" id="layout" hidden>
+      <svg class="icon-mobile" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M11 18.5h2"/></svg>
+      <svg class="icon-desktop" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="12.5" rx="2"/><path d="M8.5 20.5h7M12 16.5v4"/></svg>
+      <span id="layout-text"></span>
+    </button>
+    <button type="button" id="keyboard" hidden aria-label="Show or hide the keyboard">
+      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>
+    </button>
+    <button type="button" id="switch">Take over</button>
+  </footer>
+  <dialog id="clipboard-sheet">
+    <form method="dialog">
+      <p></p>
+      <textarea rows="5" aria-label="Text"></textarea>
+      <div><button value="cancel">Close</button><button value="insert">Insert</button></div>
+    </form>
+  </dialog>
+  <script src="gestures.js"></script>
+  <script src="selection.js"></script>
+  <script src="viewer.js"></script>
+</body>
+</html>

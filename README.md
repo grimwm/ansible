@@ -93,7 +93,7 @@ you pass `dev_machine=true` (which is what `make provision-dev` does).
 | `nvim` | yes | Installs Neovim — apt/dnf on Linux, Homebrew on macOS, winget on Windows — plus the tree-sitter CLI, ripgrep and fd on Linux and macOS (and lazygit on macOS). Where a Linux distribution's Neovim is older than LazyVim needs, the official release goes into `~/.local/nvim`. Deploys a [LazyVim](https://www.lazyvim.org) configuration to `~/.config/nvim` or `%LOCALAPPDATA%\nvim`; see [Neovim](#neovim). |
 | `git` | yes | Sets global git config on Unix: identity (only if `git_user_name`/`git_user_email` are set), aliases (`st`, `ci`, `co`, `br`, `amend`, `unstage`, `last`), `init.defaultBranch=main`, merge-on-pull, colored output, and prune-on-fetch. Deploys a git-aware prompt to `~/.zshrc.d/` and `~/.bashrc.d/`. |
 | `tmux` | | Installs tmux — apt/dnf on Linux, Homebrew on macOS, MSYS2 via winget on Windows — and deploys `tmux.conf`. On Linux with systemd it also adds a drop-in for every `tmux-spawn-*.scope`: a pane survives an OOM kill of one of its processes, and a pane is capped at 75% of RAM. |
-| `ai_workstation` | | Opt-in. With `ai_workstation_enabled=true`, deploys `ai-tmux-ensure`, `ai-watch` (with `ai-watch-relay`), `ai-log` and `~/.config/tmux/ai.conf` for a dedicated AI tmux server, logs its panes to files and restores it at boot. With `ai_workstation_cloudflared_ssh_tunnel=true`, installs `cloudflared` and a systemd user service that keeps a Cloudflare Tunnel for SSH connected. See [AI workstation and remote SSH](#ai-workstation-and-remote-ssh). |
+| `ai_workstation` | | Opt-in. With `ai_workstation_enabled=true`, deploys `ai-tmux-ensure`, `ai-watch` (with `ai-watch-relay`), `ai-log` and `~/.config/tmux/ai.conf` for a dedicated AI tmux server, logs its panes to files and restores it at boot. With `ai_workstation_cloudflared_ssh_tunnel=true`, installs `cloudflared` and a systemd user service that keeps a Cloudflare Tunnel for SSH connected. With `ai_workstation_ai_browser=true`, deploys the AI browser stack (KasmVNC screen, Chrome and read-only viewer) and `ai-browser-shot`. See [AI workstation and remote SSH](#ai-workstation-and-remote-ssh). |
 | `kitty` | | Installs the kitty terminal on Linux and macOS and deploys `~/.config/kitty/kitty.conf`. |
 | `iterm2` | | macOS only: installs iTerm2 via Homebrew Cask. |
 | `wsl2` | | Windows only: enables the WSL and Virtual Machine Platform features (rebooting if needed), updates the WSL kernel, sets WSL 2 as the default, installs and defaults `wsl_default_distribution`, and writes `~/.wslconfig`. |
@@ -120,6 +120,7 @@ Run `make vars` for the current list. All of these can be overridden with
 | `ai_workstation_enabled` | `false` | Deploy the AI tmux helpers and `ai.conf`, and restore the AI tmux server at boot. |
 | `ai_workstation_cloudflared_ssh_tunnel` | `false` | Install `cloudflared` and run a Cloudflare Tunnel for SSH (Linux). |
 | `ai_workstation_cloudflared_ssh_token_file` | `~/.secrets/cloudflared-ssh.tok` | File holding the tunnel token, created by you and never committed. |
+| `ai_workstation_ai_browser` | `false` | Deploy the AI browser stack (KasmVNC viewer) and `ai-browser-shot` (Linux). |
 | `wsl_default_distribution` | `Ubuntu` | WSL distro to install. A bare name tracks the newest stable LTS; pin (e.g. `Ubuntu-24.04`) for reproducibility. |
 
 Larger structures — the winget package list, the created Windows directories,
@@ -285,6 +286,32 @@ git worktree add ~/worktrees/<repo>-<topic> -b <branch> origin/main
 # ... work, commit and push from ~/worktrees/<repo>-<topic> ...
 git worktree remove ~/worktrees/<repo>-<topic>
 ```
+
+### The AI browser and its viewer
+
+The AI browser is a shared Google Chrome on its own KasmVNC screen, which AI
+agents drive over Chrome DevTools while the owner watches it, read-only, from a
+phone or a desktop and takes over only by pressing **Take over**. It is opt-in:
+
+```bash
+make provision ARGS="-e ai_workstation_ai_browser=true --tags ai-workstation"
+```
+
+| Path | What it is |
+| --- | --- |
+| `~/.local/share/ai-browser/viewer/` | The stack: start, stop and status scripts, the viewer proxy, the viewer page (`web/`) and its README. |
+| `~/.local/bin/ai-browser-start`, `-stop`, `-status`, `-install-kasmvnc` | Links into the viewer directory. |
+| `~/.local/bin/ai-browser-shot` | Saves a PNG of the display for agents to inspect. Read-only. |
+| `~/.local/opt/kasmvnc` | KasmVNC, unpacked for this user from the official RPM and checked against a pinned SHA-256 digest. |
+| `~/.config/systemd/user/ai-browser.service` | Starts the browser at boot (enabled, not started by provisioning). |
+
+Provisioning never starts, stops or restarts a running browser. Everything
+listens on `127.0.0.1` only; remote viewing goes through a tunnel and an access
+policy set up outside this repository. The stack needs `node` 22 or later, `python3`,
+`google-chrome`, `rpm2cpio` and `cpio`, and is written for Linux on x86_64.
+How to use it, and how the viewer behaves, is in
+[`roles/ai_workstation/files/ai-browser/README.md`](roles/ai_workstation/files/ai-browser/README.md).
+`make test-ai-browser` runs its Node.js tests.
 
 ### Remote SSH through Cloudflare Tunnel and Access
 

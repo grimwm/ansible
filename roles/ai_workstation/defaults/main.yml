@@ -46,3 +46,13 @@ ai_workstation_enable_linger: true  ## Enable lingering for this user so user se
 # sff-tmp-cleanup is deployed. On Linux with systemd a user timer runs it every
 # 6 hours.
 ai_workstation_tmp_cleanup_timer: true  ## Run sff-tmp-cleanup every 6 hours from a systemd user timer (Linux)
+
+# The shared AI browser: a KasmVNC screen with Google Chrome, and a viewer page
+# that is read-only until the person watching takes over. The stack is deployed
+# into ai_workstation_ai_browser_dir, and its commands are linked into
+# ai_workstation_bin_dir. Deploying never starts or stops a running browser.
+ai_workstation_ai_browser: false  ## Deploy the AI browser stack (KasmVNC viewer) and ai-browser-shot (Linux)
+ai_workstation_ai_browser_dir: ~/.local/share/ai-browser/viewer  ## Directory the AI browser scripts and viewer page are deployed into
+ai_workstation_ai_browser_kasmvnc_dir: ~/.local/opt/kasmvnc  ## Link to the KasmVNC install used by the AI browser
+ai_workstation_ai_browser_install_kasmvnc: true  ## Install KasmVNC for this user when it is missing (x86_64 Fedora RPM, checksum pinned)
+ai_workstation_ai_browser_boot_service: true  ## Enable the ai-browser systemd user service so the browser starts at boot (Linux)

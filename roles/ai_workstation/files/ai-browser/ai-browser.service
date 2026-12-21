@@ -1,0 +1,19 @@
+# Optional: start the AI browser at boot (needs lingering: loginctl enable-linger).
+#   cp ai-browser.service ~/.config/systemd/user/ && systemctl --user enable ai-browser.service
+# The viewer always comes back read-only.
+[Unit]
+Description=AI browser and its viewer
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=%h/.local/bin/ai-browser-start
+ExecStop=%h/.local/bin/ai-browser-stop
+TimeoutStartSec=120
+TimeoutStopSec=60
+# ai-browser-stop waits for Chrome to save its profile. Never kill it before that.
+KillMode=process
+
+[Install]
+WantedBy=default.target

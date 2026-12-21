@@ -1,0 +1,63 @@
+:root { color-scheme: dark; font: 500 15px/1.25 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+
+html, body { height: 100%; overflow: hidden; overscroll-behavior: none; background: #18181c; color: #fff; }
+body { display: flex; flex-direction: column; height: 100dvh; }
+
+#stage { position: relative; flex: 1 1 0; min-height: 0; }
+#screen { display: block; width: 100%; height: 100%; border: 0; }
+/* Two fingers still zoom the picture; one finger must not scroll or refresh this page. */
+#shield { position: absolute; inset: 0; touch-action: pinch-zoom; cursor: default; }
+[data-mode="interactive"] #shield { display: none; }
+#overlay { position: absolute; inset: 0; display: grid; place-items: center; padding: 24px; text-align: center; background: rgb(24 24 28 / .6); pointer-events: none; }
+[data-connection="connected"] #overlay { display: none; }
+
+#bar { flex: none; display: flex; align-items: center; gap: 8px; border-top: 2px solid transparent;
+  padding: 6px calc(8px + env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));
+  touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+[data-mode="interactive"] #bar { background: #4a2413; border-color: #ff8a5c; }
+
+#status { flex: 1 1 0; min-width: 0; }
+#status-text { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#status-text::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 8px; border-radius: 50%; background: #9aa0a6; }
+[data-mode="interactive"] #status-text::before { background: #ff8a5c; }
+/* Over the picture: a bar that grows would resize the remote screen. */
+#notice { position: absolute; left: 50%; bottom: 14px; width: max-content; max-width: calc(100% - 28px); transform: translateX(-50%); padding: 10px 16px; border-radius: 14px; background: #2d2e33; color: #ffd9a8; font-size: 14px; text-align: center; box-shadow: 0 2px 10px rgb(0 0 0 / .45); pointer-events: none; }
+#notice:empty { display: none; }
+
+button { flex: none; min-width: 48px; height: 44px; padding: 0 18px; border: 0; border-radius: 12px; background: #3a3a42; color: #fff; font: inherit; font-weight: 650; cursor: pointer; }
+button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+button:disabled { opacity: .6; cursor: default; }
+#keyboard { display: grid; place-items: center; padding: 0 12px; }
+#switch { background: #14794f; }
+[data-mode="interactive"] #switch { background: #fff; color: #4a2413; }
+
+/* Shows the layout in use. */
+#layout { display: grid; place-items: center; align-content: center; min-width: 58px; padding: 0 6px; }
+#layout-text { font-size: 11px; line-height: 1.2; }
+#layout svg { display: none; }
+#layout[data-shows="mobile"] .icon-mobile, #layout[data-shows="desktop"] .icon-desktop { display: block; }
+
+/* Text selection. The corner of each handle that is not round points at the text. viewer.js moves
+   them with a transform; the space around them makes them easy to hit. */
+.handle { position: absolute; top: 0; left: 0; width: 0; height: 0; touch-action: none; cursor: grab; }
+.handle::before { content: ""; position: absolute; top: 0; width: 22px; height: 22px; background: #1a73e8; box-shadow: 0 1px 3px rgb(0 0 0 / .4); }
+/* Not over the text above: a tap there is for the menu. */
+.handle::after { content: ""; position: absolute; top: 0; width: 46px; height: 42px; }
+#handle-start::before { right: 0; border-radius: 50% 0 50% 50%; }
+#handle-end::before { left: 0; border-radius: 0 50% 50% 50%; }
+#handle-start::after { right: -8px; }
+#handle-end::after { left: -8px; }
+
+#selection-menu { position: absolute; top: 0; left: 0; display: flex; overflow: hidden; border-radius: 22px; background: #2d2e33; box-shadow: 0 2px 10px rgb(0 0 0 / .45); touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+#selection-menu button { padding: 0 14px; border-radius: 0; background: none; font-weight: 550; white-space: nowrap; }
+#selection-menu button:active { background: #45464d; }
+#selection-menu button:focus-visible { outline-offset: -4px; border-radius: 22px; }
+
+#clipboard-sheet { width: min(92vw, 420px); margin: auto; padding: 16px; border: 0; border-radius: 16px; background: #2d2e33; color: #fff; }
+#clipboard-sheet::backdrop { background: rgb(0 0 0 / .5); }
+#clipboard-sheet textarea { width: 100%; margin: 10px 0; padding: 10px; border: 1px solid #5f6068; border-radius: 8px; background: #18181c; color: #fff; font: 400 16px/1.4 system-ui, sans-serif; }
+#clipboard-sheet div { display: flex; justify-content: flex-end; gap: 8px; }
+#clipboard-sheet[data-purpose="copy"] [value="insert"] { display: none; }
+#clipboard-sheet [value="insert"] { background: #14794f; }

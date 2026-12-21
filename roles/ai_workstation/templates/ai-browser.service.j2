@@ -1,0 +1,16 @@
+[Unit]
+Description=AI browser and its viewer
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={{ ai_workstation_bin_dir | expanduser }}/ai-browser-start
+ExecStop={{ ai_workstation_bin_dir | expanduser }}/ai-browser-stop
+TimeoutStartSec=120
+TimeoutStopSec=60
+# ai-browser-stop waits for Chrome to save its profile. Never kill it before that.
+KillMode=process
+
+[Install]
+WantedBy=default.target

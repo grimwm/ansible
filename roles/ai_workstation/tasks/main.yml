@@ -12,3 +12,12 @@
     - ai_workstation_cloudflared_ssh_tunnel | bool
     - ansible_facts["system"] == "Linux"
   tags: [install, config]
+
+# Opt-in (-e ai_workstation_ai_browser=true): the shared AI browser (KasmVNC
+# screen, Chrome, read-only viewer page) and ai-browser-shot.
+- name: Set up the AI browser and its viewer
+  ansible.builtin.import_tasks: ai_browser.yml
+  when:
+    - ai_workstation_ai_browser | bool
+    - ansible_facts["system"] == "Linux"
+  tags: [install, config]

@@ -1,0 +1,134 @@
+---
+# The shared AI browser on a Linux workstation: a KasmVNC screen, Google Chrome
+# with a persistent profile, and a viewer page that is read-only until the
+# person watching presses Take over. Everything listens on 127.0.0.1 only.
+# How to use it is documented in files/ai-browser/README.md.
+#
+# Deploying never starts, stops or restarts the browser: a running screen keeps
+# running with the files it started with until the next ai-browser-start.
+
+# The bin directory may not exist yet when only the AI browser is turned on.
+- name: Ensure the helper directory exists
+  ansible.builtin.file:
+    path: "{{ ai_workstation_bin_dir | expanduser }}"
+    state: directory
+    mode: "0755"
+
+- name: Ensure the AI browser viewer directory exists
+  ansible.builtin.file:
+    path: "{{ ai_workstation_ai_browser_dir | expanduser }}"
+    state: directory
+    mode: "0755"
+
+- name: Deploy the AI browser stack
+  ansible.builtin.copy:
+    src: ai-browser/
+    dest: "{{ ai_workstation_ai_browser_dir | expanduser }}/"
+    directory_mode: "0755"
+    # Keep each file as it is in the repository: the scripts stay executable and
+    # the JavaScript and web files stay plain data.
+    mode: preserve
+
+# The scripts find each other and web/ next to themselves, so the commands are
+# links into the viewer directory rather than copies.
+- name: Link the AI browser commands into the helper directory
+  ansible.builtin.file:
+    src: "{{ ai_workstation_ai_browser_dir | expanduser }}/ai-browser-{{ item }}"
+    dest: "{{ ai_workstation_bin_dir | expanduser }}/ai-browser-{{ item }}"
+    state: link
+    force: true
+  loop:
+    - start
+    - stop
+    - status
+    - install-kasmvnc
+
+# The runtime commands default to ~/.local/opt/kasmvnc. When another directory is
+# configured, record it next to the scripts, which read it unless the environment
+# sets AI_BROWSER_KASMVNC.
+- name: Record a custom KasmVNC directory for the AI browser commands
+  ansible.builtin.copy:
+    dest: "{{ ai_workstation_ai_browser_dir | expanduser }}/ai-browser.defaults"
+    mode: "0644"
+    content: |
+      # Written by the ai_workstation role. The KasmVNC directory chosen at provisioning.
+      AI_BROWSER_KASMVNC="${AI_BROWSER_KASMVNC:-{{ ai_workstation_ai_browser_kasmvnc_dir | expanduser }}}"
+  when: ai_workstation_ai_browser_kasmvnc_dir | expanduser != (ansible_facts["env"]["HOME"] ~ "/.local/opt/kasmvnc")
+
+- name: Remove the recorded KasmVNC directory when the default is used
+  ansible.builtin.file:
+    path: "{{ ai_workstation_ai_browser_dir | expanduser }}/ai-browser.defaults"
+    state: absent
+  when: ai_workstation_ai_browser_kasmvnc_dir | expanduser == (ansible_facts["env"]["HOME"] ~ "/.local/opt/kasmvnc")
+
+- name: Deploy ai-browser-shot
+  ansible.builtin.copy:
+    src: ai-browser-shot
+    dest: "{{ ai_workstation_bin_dir | expanduser }}/ai-browser-shot"
+    mode: "0755"
+
+- name: Check whether KasmVNC is installed
+  ansible.builtin.stat:
+    path: "{{ ai_workstation_ai_browser_kasmvnc_dir | expanduser }}/usr/bin/Xvnc"
+  register: ai_workstation_ai_browser_kasmvnc
+  when: ai_workstation_ai_browser_install_kasmvnc | bool
+
+# The installer unpacks the official RPM for this user only, checked against a
+# pinned SHA-256 digest. It never uses dnf, which would replace TigerVNC.
+- name: Install KasmVNC for this user
+  ansible.builtin.command: "{{ ai_workstation_ai_browser_dir | expanduser }}/ai-browser-install-kasmvnc"
+  environment:
+    AI_BROWSER_KASMVNC: "{{ ai_workstation_ai_browser_kasmvnc_dir | expanduser }}"
+    TMPDIR: "{{ ansible_facts['env']['HOME'] }}/tmp"
+  changed_when: true
+  when:
+    - ai_workstation_ai_browser_install_kasmvnc | bool
+    - not ansible_check_mode
+    - not ai_workstation_ai_browser_kasmvnc.stat.exists
+
+- name: Install the AI browser boot service
+  when:
+    - ansible_facts["system"] == "Linux"
+    - ansible_facts["service_mgr"] == "systemd"
+  block:
+    - name: Ensure the systemd user unit directory exists
+      ansible.builtin.file:
+        path: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user"
+        state: directory
+        mode: "0755"
+
+    - name: Install the AI browser service unit
+      ansible.builtin.template:
+        src: ai-browser.service.j2
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/ai-browser.service"
+        mode: "0644"
+      notify: Reload systemd user units
+
+    - name: Flush handlers so the new unit is known
+      ansible.builtin.meta: flush_handlers
+
+    # Enabled only: the browser is not started here, and a viewer that comes
+    # back at boot is always read-only.
+    - name: Start the AI browser at boot
+      ansible.builtin.systemd_service:
+        name: ai-browser.service
+        scope: user
+        enabled: "{{ ai_workstation_ai_browser_boot_service | bool }}"
+      when: not ansible_check_mode
+
+    # A user service starts at boot only when lingering is on for this user.
+    - name: Check whether lingering is enabled for this user
+      ansible.builtin.command: "loginctl show-user {{ ansible_facts['user_id'] }} --property=Linger"
+      register: ai_workstation_ai_browser_linger
+      changed_when: false
+      when:
+        - ai_workstation_ai_browser_boot_service | bool
+        - ai_workstation_enable_linger | bool
+
+    - name: Let the AI browser start at boot and outlive logout
+      ansible.builtin.command: "loginctl enable-linger {{ ansible_facts['user_id'] }}"
+      changed_when: true
+      when:
+        - ai_workstation_ai_browser_boot_service | bool
+        - ai_workstation_enable_linger | bool
+        - ai_workstation_ai_browser_linger.stdout | default("") | trim != "Linger=yes"

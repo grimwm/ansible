@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Save a PNG of the AI browser's virtual display (read-only) for agents to inspect.
+#
+#   ai-browser-shot [output.png]     default: ~/.local/state/ai-browser/shot.png
+#
+# The picture is the size of the display right now, which follows whoever is
+# watching (portrait on a phone, landscape on a desktop).
+set -euo pipefail
+out="${1:-$HOME/.local/state/ai-browser/shot.png}"
+display="${AI_BROWSER_DISPLAY:-:99}"
+mkdir -p "$(dirname "$out")"
+# Without xdpyinfo, or when it fails, the size stays unknown and import captures the root window.
+size=""
+if command -v xdpyinfo >/dev/null 2>&1; then
+  size="$(DISPLAY="$display" timeout 3 xdpyinfo 2>/dev/null | awk '/dimensions:/{print $2}' || true)"
+fi
+if [ -n "$size" ] && command -v ffmpeg >/dev/null 2>&1; then
+  ffmpeg -loglevel error -y -f x11grab -video_size "$size" -i "$display" -frames:v 1 "$out" 2>/dev/null \
+    || import -display "$display" -window root "$out"
+else
+  import -display "$display" -window root "$out"
+fi
+echo "$out"

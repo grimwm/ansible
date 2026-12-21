@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Start the AI browser and its viewer. Safe to run again: it starts only what is not running, and
+# never touches a running Chrome.
+#
+#   ai-browser-start                 start; a new screen is always read-only for the viewer
+#   ai-browser-start --interactive   also let the viewer use mouse, touch and keyboard
+#   ai-browser-start --viewonly      also return the viewer to read-only
+#
+# Parts: KasmVNC's Xvnc (the screen), Google Chrome (persistent profile, CDP for agents), a watcher
+# that keeps Chrome as large as the screen, and ai-browser-proxy (the viewer page). Everything
+# listens on 127.0.0.1 only. See README.md.
+set -euo pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+. "$HERE/ai-browser-env.sh"
+
+MODE=""
+for a in "$@"; do
+  case "$a" in
+    --interactive) MODE=interactive;;
+    --viewonly) MODE=viewonly;;
+    *) echo "usage: ai-browser-start [--interactive | --viewonly]" >&2; exit 2;;
+  esac
+done
+die() { echo "ai-browser-start: $*" >&2; exit 1; }
+
+mkdir -p "$PROFILE" "$AI_BROWSER_STATE/kasmvnc"
+chmod 700 "$AI_BROWSER_DATA" "$PROFILE" "$AI_BROWSER_STATE" "$AI_BROWSER_STATE/kasmvnc"
+exec 9>"$AI_BROWSER_STATE/start.lock"
+flock -w 60 9 || die "another ai-browser-start is still running"
+
+# launch <log name> <command>...: run in the background, detached from this shell and its lock.
+launch() {
+  local log="$AI_BROWSER_STATE/$1.log"; shift
+  setsid nohup "$@" >"$log" 2>&1 </dev/null 9>&- &
+}
+
+BIN="$AI_BROWSER_KASMVNC/usr/bin"
+[ -x "$BIN/Xvnc" ] || die "KasmVNC is not installed in $AI_BROWSER_KASMVNC; run ai-browser-install-kasmvnc"
+
+# Check before starting anything, so that a conflict does not leave half a stack running.
+[ -n "$(proxy_pids)" ] || ! port_open "$AI_BROWSER_PORT" || die "port $AI_BROWSER_PORT is in use by another program (an older viewer?)"
+
+if [ -z "$(kasmvnc_pids)" ]; then
+  ! display_up || die "display $AI_BROWSER_DISPLAY belongs to another X server; stop that one first"
+  ! port_open "$AI_BROWSER_VNC_PORT" || die "port $AI_BROWSER_VNC_PORT is in use"
+  stop_all proxy_pids 5 || die "the old viewer did not stop"  # it would believe in the old screen's mode
+
+  # A new password for every screen. Only the proxy uses it. -w allows resizing the screen; whether
+  # input counts is decided by the Accept* parameters below, for everyone.
+  password="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+  (umask 077
+   rm -f "$AI_BROWSER_STATE/kasmvnc/users"
+   printf '%s\n' "$password" > "$AI_BROWSER_STATE/kasmvnc/password"
+   printf '%s\n%s\n' "$password" "$password" | "$BIN/kasmvncpasswd" -u viewer -w "$AI_BROWSER_STATE/kasmvnc/users" >/dev/null)
+
+  options=(
+    -KasmPasswordFile "$AI_BROWSER_STATE/kasmvnc/users" -SecurityTypes None
+    # The proxy is the only client, so its address must never be blocked after failed attempts.
+    -BlacklistThreshold 0
+    # Read-only from the first moment. AllowOverride lets vncconfig, and so the proxy, change
+    # these while running; by default KasmVNC does not allow that for the keyboard.
+    -AcceptKeyEvents=0 -AcceptPointerEvents=0 -AcceptCutText=0 -SendCutText=0
+    -AllowOverride AcceptKeyEvents,AcceptPointerEvents,AcceptCutText,SendCutText
+    -interface 127.0.0.1 -UseIPv6=0 -websocketPort "$AI_BROWSER_VNC_PORT" -nolisten tcp
+    # KasmVNC also opens a UDP port for WebRTC, on every network interface, and has no option
+    # against it. Port 1 needs root, so opening it fails and KasmVNC goes on without. Setting
+    # publicIP stops it from asking a public STUN server for this machine's address.
+    -udpPort 1 -publicIP 127.0.0.1
+    -httpd "$AI_BROWSER_KASMVNC/usr/share/kasmvnc/www"
+    -AlwaysShared -AcceptSetDesktopSize=1 -geometry "${AI_BROWSER_GEOMETRY:-1440x900}" -depth 24
+  )
+  # Chrome scrolls 120 px per wheel step. With 120 units per step, a scroll message of one unit is
+  # one pixel, so the page follows the finger exactly. (tests/e2e measures this.)
+  launch xvnc env SCROLL_FACTOR_H=120 SCROLL_FACTOR_V=120 "$BIN/Xvnc" "$AI_BROWSER_DISPLAY" "${options[@]}"
+  wait_until 15 display_up || die "KasmVNC did not start; see $AI_BROWSER_STATE/xvnc.log"
+fi
+
+if ! cdp_up; then
+  # The flags agents and the saved sign-ins rely on. --restore-last-session brings the tabs back.
+  DISPLAY="$AI_BROWSER_DISPLAY" launch chrome google-chrome --user-data-dir="$PROFILE" \
+    --no-first-run --no-default-browser-check --disable-sync --hide-crash-restore-bubble \
+    --remote-debugging-address=127.0.0.1 --remote-debugging-port="$AI_BROWSER_CDP_PORT" \
+    --window-size=1440,900 --window-position=0,0 --restore-last-session
+  wait_until 20 cdp_up || echo "ai-browser-start: Chrome did not answer yet; see $AI_BROWSER_STATE/chrome.log" >&2
+fi
+
+[ -n "$(watcher_pids)" ] || launch fit-watcher "$HERE/ai-browser-fit-watcher" "$AI_BROWSER_DISPLAY"
+
+if [ -z "$(proxy_pids)" ]; then
+  launch proxy "$HERE/ai-browser-proxy" "--port=$AI_BROWSER_PORT"
+  wait_until 15 viewer_up || die "the viewer did not start; see $AI_BROWSER_STATE/proxy.log"
+fi
+
+if [ -n "$MODE" ]; then
+  curl -fsS -m 20 -H 'content-type: application/json' -d "{\"mode\":\"$MODE\"}" \
+    "http://127.0.0.1:$AI_BROWSER_PORT/api/mode" >/dev/null || die "could not switch to $MODE; see $AI_BROWSER_STATE/proxy.log"
+fi
+"$HERE/ai-browser-status"

@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+# Keeps the AI Chrome window as large as the screen whenever the viewer resizes the screen.
+# Usage: ai-browser-fit-watcher :99   (ai-browser-start runs it)
+import ctypes, sys, time
+
+DISP = sys.argv[1] if len(sys.argv) > 1 else ':99'
+X = ctypes.CDLL('libX11.so.6')
+X.XOpenDisplay.argtypes = [ctypes.c_char_p]
+X.XOpenDisplay.restype = ctypes.c_void_p
+X.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+X.XDefaultRootWindow.restype = ctypes.c_ulong
+X.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+X.XInternAtom.restype = ctypes.c_ulong
+X.XFree.argtypes = [ctypes.c_void_p]
+X.XFree.restype = ctypes.c_int
+X.XGetGeometry.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+    ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+]
+X.XQueryTree.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+    ctypes.POINTER(ctypes.c_uint),
+]
+X.XGetWindowProperty.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+    ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p),
+]
+X.XMoveResizeWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+X.XFlush.argtypes = [ctypes.c_void_p]
+
+XERR_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+X.XSetErrorHandler.argtypes = [XERR_CB]
+X.XSetErrorHandler.restype = ctypes.c_void_p
+
+class WA(ctypes.Structure):
+    _fields_ = [('x', ctypes.c_int), ('y', ctypes.c_int), ('width', ctypes.c_int), ('height', ctypes.c_int),
+        ('border_width', ctypes.c_int), ('depth', ctypes.c_int), ('visual', ctypes.c_void_p), ('root', ctypes.c_ulong),
+        ('c_class', ctypes.c_int), ('bit_gravity', ctypes.c_int), ('win_gravity', ctypes.c_int),
+        ('backing_store', ctypes.c_int), ('backing_planes', ctypes.c_ulong), ('backing_pixel', ctypes.c_ulong),
+        ('save_under', ctypes.c_int), ('colormap', ctypes.c_ulong), ('map_installed', ctypes.c_int),
+        ('map_state', ctypes.c_int), ('all_event_masks', ctypes.c_long), ('your_event_mask', ctypes.c_long),
+        ('do_not_propagate_mask', ctypes.c_long), ('override_redirect', ctypes.c_int), ('screen', ctypes.c_void_p)]
+
+X.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(WA)]
+X.XGetWindowAttributes.restype = ctypes.c_int
+
+def log(*a):
+    print(time.strftime('%Y-%m-%dT%H:%M:%S'), *a, flush=True)
+
+# Retain error handler callback globally so GC cannot collect it while Xlib holds the function pointer.
+_x11_error_handler = XERR_CB(lambda _d, _ev: 0)
+X.XSetErrorHandler(_x11_error_handler)
+
+def prop(d, w, name):
+    atom = X.XInternAtom(d, name.encode(), False)
+    at = ctypes.c_ulong(); fmt = ctypes.c_int(); n = ctypes.c_ulong(); after = ctypes.c_ulong(); data = ctypes.c_void_p()
+    status = X.XGetWindowProperty(d, w, atom, 0, 1024, False, 0, ctypes.byref(at), ctypes.byref(fmt), ctypes.byref(n), ctypes.byref(after), ctypes.byref(data))
+    try:
+        if status != 0 or not data.value or n.value == 0:
+            return None
+        return ctypes.string_at(data.value, n.value)
+    finally:
+        if data.value:
+            X.XFree(data)
+
+def screen_size(d, root):
+    rr = ctypes.c_ulong(); x = ctypes.c_int(); y = ctypes.c_int(); w = ctypes.c_uint(); h = ctypes.c_uint(); b = ctypes.c_uint(); dp = ctypes.c_uint()
+    X.XGetGeometry(d, root, ctypes.byref(rr), ctypes.byref(x), ctypes.byref(y), ctypes.byref(w), ctypes.byref(h), ctypes.byref(b), ctypes.byref(dp))
+    return w.value, h.value
+
+def chrome_windows(d, root):
+    rr = ctypes.c_ulong(); par = ctypes.c_ulong(); kids = ctypes.POINTER(ctypes.c_ulong)(); n = ctypes.c_uint()
+    if not X.XQueryTree(d, root, ctypes.byref(rr), ctypes.byref(par), ctypes.byref(kids), ctypes.byref(n)):
+        return []
+    out = []
+    try:
+        for i in range(n.value):
+            c = kids[i]
+            a = WA()
+            if not X.XGetWindowAttributes(d, c, ctypes.byref(a)):
+                continue
+            cls = prop(d, c, 'WM_CLASS') or b''
+            if a.map_state == 2 and b'chrome-profile' in cls and a.width > 50 and a.height > 50:
+                out.append((c, a.x, a.y, a.width, a.height))
+    finally:
+        if kids:
+            X.XFree(kids)
+    return out
+
+def main():
+    log('watcher start')
+    last = None
+    while True:
+        try:
+            d = X.XOpenDisplay(DISP.encode())
+            if not d:
+                time.sleep(2); continue
+            root = X.XDefaultRootWindow(d)
+            while True:
+                sw, sh = screen_size(d, root)
+                if (sw, sh) != last:
+                    log('screen', f'{sw}x{sh}'); last = (sw, sh)
+                for (w, x, y, ww, wh) in chrome_windows(d, root):
+                    if (x, y, ww, wh) != (0, 0, sw, sh):
+                        X.XMoveResizeWindow(d, w, 0, 0, sw, sh); X.XFlush(d)
+                        log('resized', hex(w), f'{ww}x{wh}+{x}+{y}', '->', f'{sw}x{sh}')
+                time.sleep(0.5)
+        except Exception as e:
+            log('error', repr(e)); time.sleep(2)
+
+if __name__ == '__main__':
+    main()

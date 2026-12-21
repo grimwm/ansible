@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Report each part of the AI browser, who is in control, and the open tabs.
+set -uo pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+. "$HERE/ai-browser-env.sh"
+
+report() { if [ -n "$2" ]; then echo "$1: running${3:+ ($3)}"; else echo "$1: stopped"; fi; }
+size="$(DISPLAY="$AI_BROWSER_DISPLAY" timeout 3 xdpyinfo 2>/dev/null | awk '/dimensions:/{print $2}')"
+mode="$(curl -fsS -m 3 "http://127.0.0.1:$AI_BROWSER_PORT/api/mode" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["mode"])' 2>/dev/null)"
+
+report "KasmVNC $AI_BROWSER_DISPLAY on 127.0.0.1:$AI_BROWSER_VNC_PORT" "$(kasmvnc_pids)" "$size"
+if [ -z "$(kasmvnc_pids)" ] && [ -n "$size" ]; then echo "  display $AI_BROWSER_DISPLAY belongs to another X server"; fi
+report "Chrome CDP 127.0.0.1:$AI_BROWSER_CDP_PORT" "$(cdp_up && echo up)"
+report "fit watcher" "$(watcher_pids)"
+report "viewer 127.0.0.1:$AI_BROWSER_PORT" "$(proxy_pids)" "mode: ${mode:-unknown}"
+curl -fsS -m 3 "http://127.0.0.1:$AI_BROWSER_CDP_PORT/json/list" 2>/dev/null | python3 -c 'import json,sys; [print("  tab:", t.get("title","")[:60], "|", t.get("url","")[:100]) for t in json.load(sys.stdin) if t.get("type")=="page"]' 2>/dev/null || true
