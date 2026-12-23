@@ -160,3 +160,47 @@
     - ansible_facts["system"] == "Linux"
     - ansible_facts["service_mgr"] == "systemd"
     - (ansible_facts["env"]["HOME"] ~ "/.config/systemd/user/sff-tmp-cleanup.timer") is exists
+
+# ai-stall-watch looks at the AI tmux windows and, when an agent looks stopped
+# or is waiting for an answer, posts to a webhook that wakes the watching
+# agent. It never types into a pane. The webhook secret is not kept in this
+# repository: the script reads it from ~/.config/ai-stall-watch/webhook.secret.
+- name: Deploy ai-stall-watch
+  ansible.builtin.copy:
+    src: ai-stall-watch
+    dest: "{{ ai_workstation_bin_dir | expanduser }}/ai-stall-watch"
+    mode: "0755"
+  when: ai_workstation_stall_watch | bool
+
+- name: Run ai-stall-watch on a timer
+  when:
+    - ai_workstation_stall_watch | bool
+    - ansible_facts["system"] == "Linux"
+    - ansible_facts["service_mgr"] == "systemd"
+  block:
+    - name: Ensure the systemd user unit directory exists for ai-stall-watch
+      ansible.builtin.file:
+        path: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user"
+        state: directory
+        mode: "0755"
+
+    - name: Install the ai-stall-watch service and timer
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/{{ item }}"
+        mode: "0644"
+      loop:
+        - ai-stall-watch.service
+        - ai-stall-watch.timer
+      notify: Reload systemd user units
+
+    - name: Flush handlers so the ai-stall-watch units are known
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start the ai-stall-watch timer
+      ansible.builtin.systemd_service:
+        name: ai-stall-watch.timer
+        scope: user
+        enabled: true
+        state: started
+      when: not ansible_check_mode

@@ -56,3 +56,8 @@ ai_workstation_ai_browser_dir: ~/.local/share/ai-browser/viewer  ## Directory th
 ai_workstation_ai_browser_kasmvnc_dir: ~/.local/opt/kasmvnc  ## Link to the KasmVNC install used by the AI browser
 ai_workstation_ai_browser_install_kasmvnc: true  ## Install KasmVNC for this user when it is missing (x86_64 Fedora RPM, checksum pinned)
 ai_workstation_ai_browser_boot_service: true  ## Enable the ai-browser systemd user service so the browser starts at boot (Linux)
+
+# ai-stall-watch checks the AI tmux windows every 3 minutes and posts to a
+# webhook when an agent looks stopped or is waiting for an answer. It never
+# types into a pane. Off unless asked for.
+ai_workstation_stall_watch: false  ## Deploy ai-stall-watch and its 3-minute systemd user timer (Linux)

@@ -1,0 +1,11 @@
+# Managed by Ansible: the ai_workstation role of https://github.com/grimwm/ansible
+[Unit]
+Description=Check AI tmux agents every 3 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=3min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
