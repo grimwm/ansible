@@ -644,25 +644,51 @@ def test_login_while_waiting_for_the_lock():
               "without the session the tunnel still idles out")
 
 
+# An after-ps-one hook that holds the "on" started with HOLD_ON=1 once it has
+# started its tunnel, until the test writes the file release. The old watchdog runs
+# this ps too, but without HOLD_ON. Before the start, on asks about the first tunnel
+# and the old watchdog, so the first other pid is that of the new tunnel. Gives up
+# after 20 seconds or more, so that it cannot hang for ever.
+HOLD_ON_HOOK = """case "${HOLD_ON:-} $* " in
+  *" -p %d "* | *" -p %d "*) ;;
+  "1 "*)
+    if [ ! -e "$HOME/barrier" ]; then
+      echo reached >"$HOME/barrier"
+      for ((i = 0; i < 400; i++)); do
+        [ ! -e "$HOME/release" ] || { echo released >>"$HOME/barrier"; break; }
+        sleep 0.05
+      done
+    fi ;;
+esac
+"""
+
+
 def test_watchdog_dies_while_the_tunnel_starts():
     for ps_fails in (False, True):
         with Env() as e:
             e.config()
             e.run("on")
-            send(e.pid("tunnel"), signal.SIGKILL)
+            first, old = e.pid("tunnel"), e.pid("watchdog")
+            send(first, signal.SIGKILL)
             if not check(wait_for(lambda: not e.tunnel()), "the first tunnel is gone"):
                 continue
-            old = e.pid("watchdog")
-            proc = subprocess.Popen([e.script, "on"], env={"HOME": e.home, "PATH": e.bin}, text=True,
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            e.write("after-ps-one", HOLD_ON_HOOK % (first, old))
+            proc = subprocess.Popen([e.script, "on"], env={"HOME": e.home, "PATH": e.bin, "HOLD_ON": "1"},
+                                    text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE)
             e.others.append(proc)
-            if not check(wait_for(lambda: e.starts() == 2), "on starts another tunnel"):
+            if not check(wait_for(lambda: e.read("barrier") == "reached\n", 20) and e.pid("tunnel") != first,
+                         "on starts another tunnel and is held before it looks for the watchdog"):
                 continue
             if ps_fails:
                 e.write("ps-fails", "")
             send(old, signal.SIGKILL)
+            if not check(wait_for(lambda: not command_of(old)), "the old watchdog is gone"):
+                continue
+            e.write("release", "")
             out, err = proc.communicate(timeout=30)
             detail = "exit %d\n%s%s" % (proc.returncode, out, err)
+            check(e.read("barrier") == "reached\nreleased\n", "on was held until then", detail)
             if ps_fails:
                 check(proc.returncode == 1 and "ps failed" in err and "tunnel started" in out
                       and "watchdog" not in out and e.tunnel() and not e.running("__watchdog"),
