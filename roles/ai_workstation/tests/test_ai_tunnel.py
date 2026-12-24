@@ -14,6 +14,7 @@ bash binary to run the helper with that version, e.g. a bash 3.2 as on macOS.
 import concurrent.futures
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -42,6 +43,7 @@ while :; do sleep 0.2; done
 """
 
 FAKE_PS = """#!/usr/bin/env bash
+[ ! -e "$HOME/ps-fails" ] || exit 1
 case " $* " in
   *" -p "*) exec "{ps}" "$@" ;;
 esac
@@ -405,26 +407,42 @@ def test_environment_wins():
               "off stops a tunnel started with other settings", said(r))
 
 
-def test_idle_watchdog():
-    fast = {"AI_TUNNEL_IDLE_SECS": "2", "AI_TUNNEL_CHECK_SECS": "1"}
-    for name, line in (("sshd-session", "sshd-session: someone@notty"), ("older sshd", "sshd: someone@pts/3")):
+FAST = {"AI_TUNNEL_IDLE_SECS": "2", "AI_TUNNEL_CHECK_SECS": "1"}
+
+
+def idle_watchdog(*sessions):
+    for name, line in sessions:
         with Env() as e:
             e.config()
             e.write("ssh-sessions", line + "\n")
-            e.run("on", **fast)
+            e.run("on", **FAST)
             time.sleep(4)
             check(e.tunnel() and e.watchdog(), "an SSH session (%s) keeps the tunnel up" % name)
             # Neither the listener nor a login that is not finished counts.
             e.write("ssh-sessions", "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups\n"
-                                    "sshd-session: someone [priv]\n")
+                                    "sshd-session: someone [priv]\nsshd: someone [net]\n"
+                                    "sshd-session: [accepted]\n")
             check(wait_for(lambda: not e.running("cloudflared") and not e.running("__watchdog")),
                   "without a session the watchdog stops the tunnel and exits")
             check(not e.pid("tunnel") and not e.pid("watchdog"), "and removes the pid files")
             check(not e.exists("systemctl-calls"), "and never calls systemctl")
+
+
+def test_idle_watchdog():
+    idle_watchdog(("sshd-session", "sshd-session: someone@notty"), ("older sshd", "sshd: someone@pts/3"))
+
+
+def test_idle_watchdog_forwarding():
+    """ssh -N, ssh -W and ProxyJump hops are shown with the bare user name."""
+    idle_watchdog(("only forwarding", "sshd-session: someone"),
+                  ("only forwarding, older sshd, padded title", "sshd: someone  "))
+
+
+def test_watchdog_exits_with_the_tunnel():
     with Env() as e:
         e.config()
         e.write("ssh-sessions", "sshd-session: someone@notty\n")
-        e.run("on", **fast)
+        e.run("on", **FAST)
         send(e.pid("tunnel"), signal.SIGKILL)
         check(wait_for(lambda: not e.running("__watchdog")), "the watchdog exits when the tunnel is gone")
 
@@ -455,6 +473,83 @@ def test_process_matching():
         r = e.run("off")
         check(not command_of(ours) and not e.running("__watchdog"), "off catches strays", said(r))
         check(other.poll() is None and service.poll() is None, "unrelated cloudflared processes are left alone")
+
+
+def test_failed_process_query():
+    """When ps fails, nobody knows what runs: change nothing."""
+    with Env() as e:
+        e.config()
+        e.write("ps-fails", "")
+        r = e.run("on")
+        check(r.returncode == 1 and "ps failed" in r.stderr and e.starts() == 0 and not e.pid("tunnel"),
+              "on starts nothing when ps fails", said(r))
+        e.remove("ps-fails")
+
+        e.write("ssh-sessions", "sshd-session: someone@notty\n")
+        e.run("on", AI_TUNNEL_IDLE_SECS="2", AI_TUNNEL_CHECK_SECS="1")
+        tunnel, watchdog = e.pid("tunnel"), e.pid("watchdog")
+        e.write("ps-fails", "")
+        r = e.run("on")
+        check(r.returncode == 1 and "ps failed" in r.stderr and e.starts() == 1,
+              "on starts no second tunnel when ps fails", said(r))
+        r = e.run("off")
+        check(r.returncode == 1 and "ps failed" in r.stderr and "not running" not in r.stdout,
+              "off reports that ps fails", said(r))
+        r = e.run("status")
+        check(r.returncode == 1 and re.search(r"tunnel: +unknown", r.stdout)
+              and re.search(r"watchdog: +unknown", r.stdout), "status says unknown when ps fails", said(r))
+        time.sleep(2.5)
+        check((e.pid("tunnel"), e.pid("watchdog")) == (tunnel, watchdog) and e.tunnel() and e.watchdog(),
+              "both keep running and stay recorded")
+        e.remove("ps-fails")
+        e.remove("ssh-sessions")
+        check(wait_for(lambda: not e.running("cloudflared") and not e.running("__watchdog")),
+              "the watchdog still stops the idle tunnel once ps works again")
+
+
+def test_watchdog_keeps_a_tunnel_without_pid_file():
+    with Env() as e:
+        e.config()
+        e.write("ssh-sessions", "sshd-session: someone@notty\n")
+        e.run("on", AI_TUNNEL_IDLE_SECS="2", AI_TUNNEL_CHECK_SECS="1")
+        tunnel = e.pid("tunnel")
+        # The same command, but not the process this watchdog looks after.
+        other = e.spawn("tunnel", "--config", e.yml, "--no-autoupdate", "run", "example")
+        os.unlink(os.path.join(e.state, "tunnel.pid"))
+        check(wait_for(lambda: e.pid("tunnel") == tunnel) and e.watchdog(),
+              "the watchdog records its tunnel again when the pid file is lost")
+        e.remove("ssh-sessions")
+        check(wait_for(lambda: not command_of(tunnel) and not e.running("__watchdog")),
+              "and still stops it when idle")
+        check(other.poll() is None, "but not another process with the same command")
+    with Env() as e:
+        e.config()
+        e.run("on", AI_TUNNEL_CHECK_SECS="1")
+        tunnel = e.pid("tunnel")
+        os.unlink(os.path.join(e.state, "tunnel.pid"))
+        send(tunnel, signal.SIGKILL)
+        check(wait_for(lambda: not e.running("__watchdog")) and not e.pid("tunnel"),
+              "without the pid file and the tunnel the watchdog exits")
+
+
+def test_config_template():
+    """The role writes the unit name so that the shell reads it back unchanged."""
+    with open(os.path.join(ROLE, "templates", "ai-tunnel.config.j2")) as f:
+        template = f.read()
+    # What Ansible's quote filter does, without needing Ansible here.
+    values = {"ai_workstation_ai_tunnel_mode": "always-on",
+              "ai_workstation_cloudflared_ssh_service_name": r"cloudflared\x20ssh"}
+
+    def render(match):
+        name, _, quoted = match.group(1).partition("|")
+        value = values[name.strip()]
+        return shlex.quote(value) if quoted.strip() == "quote" else value
+
+    with Env() as e:
+        e.config(re.sub(r"\{\{(.*?)\}\}", render, template))
+        r = e.run("on")
+        check(r.returncode == 0 and r"--user start cloudflared\x20ssh" in e.read("systemctl-calls"),
+              "an escaped unit name keeps its backslash", said(r) + e.read("systemctl-calls"))
 
 
 def test_concurrent_on():

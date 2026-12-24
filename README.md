@@ -417,7 +417,8 @@ The two modes:
 - **`on-demand`** (the default). `on` starts `cloudflared` in the background,
   where it outlives the SSH session that started it, together with a watchdog.
   Any open SSH session on the machine counts as activity, whether or not it came
-  through the tunnel. After 30 minutes without one, the watchdog stops the
+  through the tunnel, and so does a connection that only forwards (`ssh -N`,
+  `ProxyJump`). After 30 minutes without one, the watchdog stops the
   tunnel and exits. Running `on` again changes nothing except that it counts as
   activity. Nothing starts at boot.
 - **`always-on`**, for a Linux workstation whose tunnel is the systemd user

@@ -5,7 +5,7 @@
 # on-demand: "ai-tunnel on" starts the tunnel, and it stops when idle.
 # always-on: the tunnel is the systemd user service named below (Linux).
 AI_TUNNEL_MODE={{ ai_workstation_ai_tunnel_mode }}
-AI_TUNNEL_SYSTEMD_UNIT={{ ai_workstation_cloudflared_ssh_service_name }}
+AI_TUNNEL_SYSTEMD_UNIT={{ ai_workstation_cloudflared_ssh_service_name | quote }}
 
 # The tunnel of on-demand mode. Either a locally managed tunnel:
 #AI_TUNNEL_CONFIG=~/.cloudflared/config.yml
