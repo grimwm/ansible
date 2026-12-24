@@ -184,14 +184,18 @@
         state: directory
         mode: "0755"
 
-    - name: Install the ai-stall-watch service and timer
-      ansible.builtin.copy:
-        src: "{{ item }}"
-        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/{{ item }}"
+    - name: Install the ai-stall-watch service
+      ansible.builtin.template:
+        src: ai-stall-watch.service.j2
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/ai-stall-watch.service"
         mode: "0644"
-      loop:
-        - ai-stall-watch.service
-        - ai-stall-watch.timer
+      notify: Reload systemd user units
+
+    - name: Install the ai-stall-watch timer
+      ansible.builtin.copy:
+        src: ai-stall-watch.timer
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/ai-stall-watch.timer"
+        mode: "0644"
       notify: Reload systemd user units
 
     - name: Flush handlers so the ai-stall-watch units are known
@@ -204,3 +208,17 @@
         enabled: true
         state: started
       when: not ansible_check_mode
+
+# Turning ai-stall-watch off stops and disables its timer if an earlier run
+# installed it. A timer that was never installed is not an error.
+- name: Stop and disable the ai-stall-watch timer when it is turned off
+  ansible.builtin.systemd_service:
+    name: ai-stall-watch.timer
+    scope: user
+    enabled: false
+    state: stopped
+  when:
+    - not ai_workstation_stall_watch | bool
+    - ansible_facts["system"] == "Linux"
+    - ansible_facts["service_mgr"] == "systemd"
+    - (ansible_facts["env"]["HOME"] ~ "/.config/systemd/user/ai-stall-watch.timer") is exists

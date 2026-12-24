@@ -18,6 +18,9 @@ reported.
 
 The same stall is reported once. It is reported again only if it is still
 there after REPEAT_SECONDS, so a missed wake is retried without flooding.
+A report counts as delivered only when the webhook accepts it. If the POST
+fails, a short message goes to stderr, the exit status is still 0 so the
+timer keeps running, and the next run sends the report again.
 
 Configuration, all optional, in ~/.config/ai-stall-watch/config (KEY=VALUE):
   WINDOWS          space-separated tmux window names to watch. Empty means
@@ -35,11 +38,13 @@ Usage:
 """
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 HOME = os.path.expanduser("~")
@@ -107,18 +112,18 @@ def windows():
         "list-windows",
         "-a",
         "-F",
-        "#{window_name}\t#{pane_pid}\t#{pane_current_command}",
+        "#{pane_id}\t#{session_name}\t#{window_name}\t#{pane_pid}\t#{pane_current_command}",
     )
     rows = []
     for line in out.stdout.splitlines():
         parts = line.split("\t")
-        if len(parts) == 3:
+        if len(parts) == 5:
             rows.append(parts)
     return rows
 
 
-def pane_text(window):
-    out = tmux("capture-pane", "-p", "-t", "main:" + window, "-S", "-40")
+def pane_text(pane_id):
+    out = tmux("capture-pane", "-p", "-t", pane_id, "-S", "-40")
     return out.stdout
 
 
@@ -170,12 +175,17 @@ def classify(text, command, children):
     working_child = any(token in cmd for cmd in children for token in WORK_TOKENS)
     question = any(marker in tail for marker in QUESTION_MARKERS)
     agent_alive = any(name in command for name in ("claude", "muse", "grok", "node"))
+    # Running work is never reported, so it is checked before the reportable
+    # states. Once the agent has exited, the busy and background markers left
+    # on the pane are stale text, so only a running child process counts.
+    if working_child:
+        return "working"
     if not agent_alive:
         return "exited"
-    if question and not busy:
-        return "waiting"
-    if busy or background or working_child:
+    if busy or background:
         return "working"
+    if question:
+        return "waiting"
     if "❯" in tail:
         return "idle"
     return "working"
@@ -197,6 +207,12 @@ def save_state(state):
     with open(tmp, "w") as fh:
         json.dump(state, fh)
     os.replace(tmp, path)
+
+
+def mark_reported(state, entries, now):
+    for entry in entries:
+        entry["reported_at"] = now
+    save_state(state)
 
 
 def notify(url, secret, payload):
@@ -227,26 +243,28 @@ def main():
     now = time.time()
     state = load_state()
     reports = []
+    reported = []
 
-    for window, pid, command in windows():
+    panes = windows()
+    for pane_id, session, window, pid, command in panes:
         if wanted:
             if window not in wanted:
                 continue
         elif not any(name in command for name in ("claude", "muse", "grok")):
             continue
-        text = pane_text(window)
+        text = pane_text(pane_id)
         digest = hashlib.sha256(text.encode()).hexdigest()
         children = child_commands(pid)
         kind = classify(text, command, children)
-        prev = state.get(window)
+        prev = state.get(pane_id)
         if not prev or prev.get("digest") != digest:
-            state[window] = {
+            state[pane_id] = {
                 "digest": digest,
                 "changed_at": now,
                 "reported_at": 0,
                 "kind": kind,
             }
-            prev = state[window]
+            prev = state[pane_id]
         unchanged = now - float(prev.get("changed_at", now))
         stalled = kind == "exited" or (
             kind == "waiting" and unchanged >= min(60, idle_seconds)
@@ -260,8 +278,10 @@ def main():
         last = float(prev.get("reported_at", 0))
         if last and now - last < repeat_seconds:
             continue
+        reported.append(prev)
         reports.append(
             {
+                "session": session,
                 "window": window,
                 "reason": "stopped" if kind == "idle" else kind,
                 "unchanged_seconds": int(unchanged),
@@ -269,8 +289,16 @@ def main():
                 "pane": "\n".join(text.splitlines()[-30:]),
             }
         )
-        prev["reported_at"] = now
 
+    # A pane id is not reused while the tmux server lives, so entries for
+    # panes that are gone are dropped. An empty listing drops nothing.
+    live = {row[0] for row in panes}
+    if live:
+        for key in [key for key in state if key not in live]:
+            del state[key]
+
+    # Pane observations are saved now. reported_at is set only once a report
+    # has gone out, so a failed POST is retried on the next run.
     if not args.dry_run:
         save_state(state)
     if not reports:
@@ -295,8 +323,34 @@ def main():
                 "ai-stall-watch: webhook URL or secret is not configured; nothing sent",
                 file=sys.stderr,
             )
+            # With no webhook the printed report is the delivery, so it
+            # keeps the REPEAT_SECONDS limit.
+            mark_reported(state, reported, now)
         return 0
-    status = notify(cfg["WEBHOOK_URL"], secret, payload)
+    # The message names only the error type or HTTP status: the URL and the
+    # secret never reach the journal.
+    try:
+        status = notify(cfg["WEBHOOK_URL"], secret, payload)
+    except urllib.error.HTTPError as err:
+        print(
+            "ai-stall-watch: webhook answered HTTP %s; will retry next run" % err.code,
+            file=sys.stderr,
+        )
+        return 0
+    except (OSError, ValueError, http.client.HTTPException) as err:
+        print(
+            "ai-stall-watch: webhook POST failed (%s); will retry next run"
+            % type(err).__name__,
+            file=sys.stderr,
+        )
+        return 0
+    if not 200 <= status < 300:
+        print(
+            "ai-stall-watch: webhook answered HTTP %s; will retry next run" % status,
+            file=sys.stderr,
+        )
+        return 0
+    mark_reported(state, reported, now)
     print("ai-stall-watch: notified, HTTP %s" % status)
     return 0
 
