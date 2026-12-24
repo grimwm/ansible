@@ -29,8 +29,10 @@ Configuration, all optional, in ~/.config/ai-stall-watch/config (KEY=VALUE):
   SECRET_FILE      file holding the webhook bearer secret (mode 0600).
   IDLE_SECONDS     default 240
   REPEAT_SECONDS   default 1200
-Without WEBHOOK_URL or the secret file, the report is printed and nothing is
-sent.
+Without WEBHOOK_URL or the secret file nothing is sent and nothing is recorded
+as delivered: each run prints one short line with the number of stalls seen,
+and the stalls are reported once the webhook is configured. The full report
+is printed only by --dry-run.
 
 Usage:
   ai-stall-watch            check and notify
@@ -244,9 +246,14 @@ def main():
     state = load_state()
     reports = []
     reported = []
+    seen = set()
 
     panes = windows()
     for pane_id, session, window, pid, command in panes:
+        # A linked session (ai-watch makes one) lists the same pane again.
+        if pane_id in seen:
+            continue
+        seen.add(pane_id)
         if wanted:
             if window not in wanted:
                 continue
@@ -316,16 +323,19 @@ def main():
     if os.path.isfile(secret_file):
         with open(secret_file) as fh:
             secret = fh.read().strip()
-    if args.dry_run or not cfg["WEBHOOK_URL"] or not secret:
+    if args.dry_run:
         print(json.dumps(payload, indent=2))
-        if not args.dry_run:
-            print(
-                "ai-stall-watch: webhook URL or secret is not configured; nothing sent",
-                file=sys.stderr,
-            )
-            # With no webhook the printed report is the delivery, so it
-            # keeps the REPEAT_SECONDS limit.
-            mark_reported(state, reported, now)
+        return 0
+    if not cfg["WEBHOOK_URL"] or not secret:
+        # Nothing was delivered, so reported_at stays unset and the stalls go
+        # out once the webhook is configured. One line, not the report: this
+        # runs every few minutes.
+        print(
+            "ai-stall-watch: %d stall%s seen; webhook URL or secret is not"
+            " configured, nothing sent"
+            % (len(reports), "" if len(reports) == 1 else "s"),
+            file=sys.stderr,
+        )
         return 0
     # The message names only the error type or HTTP status: the URL and the
     # secret never reach the journal.
