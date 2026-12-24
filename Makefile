@@ -20,7 +20,7 @@ PYTHON ?= python3
 LINT_VENV := .venv-lint
 LINT_STAMP := $(LINT_VENV)/.ansible-lint-$(ANSIBLE_LINT_VERSION)
 
-.PHONY: help vars tags lint test test-ai-browser provision provision-dev
+.PHONY: help vars tags lint test test-ai-browser test-ai-tunnel provision provision-dev
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -69,6 +69,10 @@ test: ## Test the AI tmux helpers on a throwaway tmux server (needs tmux and pyt
 test-ai-browser: ## Test the AI browser viewer scripts (needs node)
 	mkdir -p "$$HOME/tmp"
 	TMPDIR="$$HOME/tmp" node --test roles/ai_workstation/tests/ai-browser/*.test.js
+
+# Uses a fake cloudflared and a fake systemctl; no real tunnel is touched.
+test-ai-tunnel: ## Test the ai-tunnel helper (needs bash and python3)
+	$(PYTHON) roles/ai_workstation/tests/test_ai_tunnel.py
 
 provision: ## Provision this machine
 	$(PLAYBOOK) $(BECOME_FLAG) $(ARGS)
