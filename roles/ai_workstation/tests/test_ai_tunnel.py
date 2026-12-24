@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+"""Tests for ai-tunnel, the on-demand Cloudflare Tunnel helper.
+
+Everything runs in a throwaway HOME under ~/tmp with a fake cloudflared, a fake
+systemctl and a ps wrapper that hides the real SSH sessions of this machine and
+shows the fake ones a test asks for. No real tunnel, systemd service or file in
+your home is touched, and nothing connects to the network.
+
+Run:  python3 roles/ai_workstation/tests/test_ai_tunnel.py   (or: make test-ai-tunnel)
+Needs bash, ps and python3; no other packages. Set AI_TUNNEL_TEST_BASH to a
+bash binary to run the helper with that version, e.g. a bash 3.2 as on macOS.
+"""
+
+import concurrent.futures
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+
+ROLE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROLE, "files", "ai-tunnel")
+BASH = os.environ.get("AI_TUNNEL_TEST_BASH") or shutil.which("bash")
+TOKEN = "FAKE-TOKEN-do-not-print"
+# What ai-tunnel may use. setsid is left out on purpose: see Env(setsid=...).
+TOOLS = ("env cat ps grep sleep nohup mkdir chmod rm mv ln readlink touch date "
+         "stat id dirname basename tail kill uname").split()
+
+FAKE_CLOUDFLARED = """#!/usr/bin/env bash
+# Stands in for cloudflared: says it started, then waits to be stopped.
+if [ -e "$HOME/cloudflared-fails" ]; then
+  echo "fake cloudflared: cannot start" >&2
+  exit 1
+fi
+echo "$$" >>"$HOME/cloudflared-starts"
+while :; do sleep 0.2; done
+"""
+
+FAKE_PS = """#!/usr/bin/env bash
+case " $* " in
+  *" -p "*) exec "{ps}" "$@" ;;
+esac
+"{ps}" "$@" | grep -Ev '^sshd'
+[ ! -e "$HOME/ssh-sessions" ] || cat "$HOME/ssh-sessions"
+"""
+
+# Keeps the unit state in a file and logs every call.
+FAKE_SYSTEMCTL = """#!/usr/bin/env bash
+echo "$*" >>"$HOME/systemctl-calls"
+state="$(cat "$HOME/unit-state" 2>/dev/null || echo inactive)"
+case " $* " in
+  *" is-active "*) echo "$state"; [ "$state" = active ] ;;
+  *" start "*)
+    [ ! -e "$HOME/unit-missing" ] || { echo "Unit not found." >&2; exit 5; }
+    [ -e "$HOME/unit-crashes" ] && echo activating >"$HOME/unit-state" ||
+      echo active >"$HOME/unit-state" ;;
+  *" stop "*) echo inactive >"$HOME/unit-state" ;;
+esac
+"""
+
+# macOS stat: no -c, and -f %m prints the modification time.
+FAKE_BSD_STAT = """#!/usr/bin/env bash
+[ "$1" = -f ] && [ "$2" = %m ] || {{ echo "stat: illegal option" >&2; exit 1; }}
+exec "{stat}" -c %Y "$3"
+"""
+
+failures = []
+checks = 0
+
+
+def check(ok, what, detail=""):
+    global checks
+    checks += 1
+    print("  %s  %s" % ("ok  " if ok else "FAIL", what))
+    if not ok:
+        failures.append(what)
+        if detail:
+            print("        " + str(detail).strip().replace("\n", "\n        "))
+
+
+def wait_for(condition, timeout=8.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if condition():
+            return True
+        time.sleep(0.05)
+    return bool(condition())
+
+
+def command_of(pid):
+    """Command line of a live process, or an empty string."""
+    out = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "stat=,command="],
+                         capture_output=True, text=True).stdout.strip()
+    return "" if not out or out.startswith("Z") else out.split(None, 1)[1]
+
+
+def send(pid, sig):
+    """Signal one process. Pid 0 (no pid file) would mean our own group."""
+    if pid <= 0:
+        raise ValueError("no process to signal")
+    os.kill(pid, sig)
+
+
+class Env:
+    """A throwaway HOME with ai-tunnel installed the way the role does it."""
+
+    def __init__(self, macos=False):
+        scratch = os.path.join(os.path.expanduser("~"), "tmp")
+        os.makedirs(scratch, exist_ok=True)
+        self.root = tempfile.mkdtemp(prefix="ai-tunnel-test-", dir=scratch)
+        self.home = os.path.join(self.root, "home")
+        self.bin = os.path.join(self.root, "bin")
+        self.state = os.path.join(self.home, ".local/state/ai-tunnel")
+        os.makedirs(self.home)
+        os.makedirs(self.bin)
+        for tool in TOOLS + ([] if macos else ["setsid"]):
+            path = shutil.which(tool)
+            if path:
+                os.symlink(path, os.path.join(self.bin, tool))
+        os.symlink(BASH, os.path.join(self.bin, "bash"))
+        self.install("cloudflared", FAKE_CLOUDFLARED)
+        self.install("ps", FAKE_PS.format(ps=shutil.which("ps")))
+        if macos:
+            self.install("stat", FAKE_BSD_STAT.format(stat=shutil.which("stat")))
+        else:
+            self.install("systemctl", FAKE_SYSTEMCTL)
+        self.script = os.path.join(self.bin, "ai-tunnel")
+        shutil.copy(SCRIPT, self.script)
+        os.chmod(self.script, 0o755)
+        self.yml = self.write("tunnel.yml", "tunnel: example\n")
+        self.others = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        for proc in self.others:
+            proc.kill()
+            proc.wait()
+        out = subprocess.run(["ps", "-axww", "-o", "pid=,command="],
+                             capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            pid, _, cmd = line.strip().partition(" ")
+            if self.root + "/" in cmd and int(pid) != os.getpid():
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def install(self, name, text):
+        path = os.path.join(self.bin, name)
+        if os.path.lexists(path):
+            os.unlink(path)
+        with open(path, "w") as f:
+            f.write(text)
+        os.chmod(path, 0o755)
+
+    def write(self, name, text):
+        path = os.path.join(self.home, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def remove(self, name):
+        os.unlink(os.path.join(self.home, name))
+
+    def exists(self, name):
+        return os.path.exists(os.path.join(self.home, name))
+
+    def read(self, name):
+        try:
+            with open(os.path.join(self.home, name)) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def config(self, text=None):
+        self.write(".config/ai-tunnel/config",
+                   "AI_TUNNEL_CONFIG=~/tunnel.yml\nAI_TUNNEL_NAME=example\n"
+                   if text is None else text)
+
+    def run(self, *args, **env):
+        full = {"HOME": self.home, "PATH": self.bin, "LANG": "C"}
+        full.update(env)
+        # A timeout here means a background process kept our pipes open, which
+        # would also hang `ssh host ai-tunnel on`.
+        return subprocess.run([self.script] + list(args), env=full, text=True,
+                              stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=30)
+
+    def pid(self, name):
+        text = self.read(".local/state/ai-tunnel/%s.pid" % name)
+        return int(text.split("\n")[0]) if text else 0
+
+    def tunnel(self):
+        return command_of(self.pid("tunnel")) if self.pid("tunnel") else ""
+
+    def watchdog(self):
+        return command_of(self.pid("watchdog")) if self.pid("watchdog") else ""
+
+    def running(self, needle):
+        """Pids of live processes of this HOME whose command has needle."""
+        out = subprocess.run(["ps", "-axww", "-o", "pid=,stat=,command="],
+                             capture_output=True, text=True).stdout
+        found = []
+        for line in out.splitlines():
+            pid, state, cmd = line.split(None, 2)
+            if self.bin in cmd and needle in cmd and not state.startswith("Z"):
+                found.append(int(pid))
+        return found
+
+    def starts(self):
+        return len(self.read("cloudflared-starts").split())
+
+    def spawn(self, *args):
+        proc = subprocess.Popen(
+            [os.path.join(self.bin, "cloudflared")] + list(args),
+            env={"HOME": self.home, "PATH": self.bin},
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        self.others.append(proc)
+        time.sleep(0.5)
+        return proc
+
+
+def said(result):
+    return "exit %d\n%s%s" % (result.returncode, result.stdout, result.stderr)
+
+
+def test_usage():
+    with Env() as e:
+        r = e.run("--help")
+        check(r.returncode == 0 and all(w in r.stdout for w in
+              ("ai-tunnel on", "ai-tunnel off", "ai-tunnel status", "--force")),
+              "--help explains the subcommands", said(r))
+        for args in ((), ("bogus",), ("on", "extra"), ("off", "--frce")):
+            r = e.run(*args)
+            check(r.returncode == 2 and "sage" in r.stderr,
+                  "%s is a usage error" % (args,), said(r))
+
+
+def test_missing_config():
+    with Env() as e:
+        for text, why in ((None, "no config file"), ("AI_TUNNEL_MODE=on-demand\n", "a config without a tunnel")):
+            if text:
+                e.config(text)
+            r = e.run("on")
+            check(r.returncode == 2 and ".config/ai-tunnel/config" in r.stderr
+                  and "AI_TUNNEL_CONFIG" in r.stderr and "AI_TUNNEL_TOKEN_FILE" in r.stderr,
+                  "on with %s names the file and the keys" % why, said(r))
+            r = e.run("status")
+            check(r.returncode == 1 and "not running" in r.stdout,
+                  "status with %s says not running" % why, said(r))
+            r = e.run("off")
+            check(r.returncode == 0, "off with %s is harmless" % why, said(r))
+        check(e.starts() == 0, "nothing was started")
+
+
+def test_bad_settings():
+    with Env() as e:
+        ok = "AI_TUNNEL_CONFIG=~/tunnel.yml\n"
+        e.write("empty.tok", "")
+        for text, word in (
+                (ok + "AI_TUNNEL_MODE=sometimes\n", "AI_TUNNEL_MODE"),
+                (ok + "AI_TUNNEL_IDLE_SECS=30m\n", "AI_TUNNEL_IDLE_SECS"),
+                (ok + "AI_TUNNEL_CHECK_SECS=0\n", "AI_TUNNEL_CHECK_SECS"),
+                (ok + "AI_TUNNEL_TOKEN_FILE=~/empty.tok\n", "both"),
+                (ok + "AI_TUNNEL_CLOUDFLARED=~/nowhere\n", "nowhere"),
+                ("AI_TUNNEL_CONFIG=~/missing.yml\n", "missing.yml"),
+                ("AI_TUNNEL_TOKEN_FILE=~/missing.tok\n", "missing.tok"),
+                ("AI_TUNNEL_TOKEN_FILE=~/empty.tok\n", "empty")):
+            e.config(text)
+            r = e.run("on")
+            check(r.returncode == 2 and word in r.stderr and "unbound" not in r.stderr,
+                  "on refuses %r" % text.split("\n")[-2], said(r))
+        check(e.starts() == 0, "nothing was started")
+
+
+def test_on_off(macos=False):
+    with Env(macos=macos) as e:
+        e.config()
+        r = e.run("status")
+        check(r.returncode == 1, "status exits 1 before on", said(r))
+
+        r = e.run("on")
+        tunnel, watchdog = e.pid("tunnel"), e.pid("watchdog")
+        check(r.returncode == 0 and r.stderr == "", "on succeeds quietly on stderr", said(r))
+        check(e.tunnel().endswith("cloudflared tunnel --config %s --no-autoupdate run example" % e.yml),
+              "cloudflared runs the configured tunnel", e.tunnel())
+        check("ai-tunnel" in e.watchdog(), "the idle watchdog runs", e.watchdog())
+        check("pid %d" % tunnel in r.stdout and "pid %d" % watchdog in r.stdout,
+              "on prints both pids", said(r))
+        check(stat.S_IMODE(os.stat(e.state).st_mode) == 0o700, "the state directory is private")
+        loose = [n for n in os.listdir(e.state)
+                 if stat.S_IMODE(os.stat(os.path.join(e.state, n)).st_mode) & 0o077]
+        check(not loose, "the state files are private", loose)
+        if not macos and shutil.which("setsid"):
+            check(os.getsid(tunnel) == tunnel and os.getsid(watchdog) == watchdog,
+                  "both run in a session of their own")
+        send(tunnel, signal.SIGHUP)
+        send(watchdog, signal.SIGHUP)
+        time.sleep(0.5)
+        check(e.tunnel() and e.watchdog(), "both survive the hangup of the starting session")
+
+        r = e.run("on")
+        check(r.returncode == 0 and "already running" in r.stdout, "a second on is a no-op", said(r))
+        check((e.pid("tunnel"), e.pid("watchdog"), e.starts()) == (tunnel, watchdog, 1),
+              "the same processes keep running")
+
+        r = e.run("status")
+        check(r.returncode == 0, "status exits 0 while the tunnel runs", said(r))
+        for pattern in (r"mode: +on-demand", r"tunnel: +running \(pid %d\)" % tunnel,
+                        r"watchdog: +running \(pid %d\)" % watchdog,
+                        r"last activity: +\d+s ago", r"idle limit: +1800s"):
+            check(re.search(pattern, r.stdout), "status shows /%s/" % pattern, said(r))
+
+        r = e.run("off")
+        check(r.returncode == 0 and r.stderr == "", "off succeeds", said(r))
+        check(not command_of(tunnel) and not command_of(watchdog), "off stops both")
+        left = [n for n in os.listdir(e.state) if n.endswith(".pid") or n == "lock"]
+        check(not left, "off removes the pid files", left)
+        r = e.run("status")
+        check(r.returncode == 1 and "not running" in r.stdout, "status exits 1 after off", said(r))
+        r = e.run("off")
+        check(r.returncode == 0 and "not running" in r.stdout, "a second off is harmless", said(r))
+
+
+def test_macos_tools():
+    test_on_off(macos=True)
+    with Env(macos=True) as e:
+        e.config("AI_TUNNEL_MODE=always-on\n")
+        r = e.run("on")
+        check(r.returncode == 2 and "systemd" in r.stderr and "on-demand" in r.stderr,
+              "always-on without systemd says to use on-demand", said(r))
+
+
+def test_background_pids():
+    """The scripts this replaces printed $! too late, which set -u can reject."""
+    with Env() as e:
+        e.config()
+        e.run("on")
+        send(e.pid("watchdog"), signal.SIGKILL)
+        wait_for(lambda: not e.watchdog())
+        r = e.run("status")
+        check(r.returncode == 0 and re.search(r"watchdog: +not running", r.stdout),
+              "status shows a missing watchdog", said(r))
+        r = e.run("on")
+        check(r.returncode == 0 and "unbound" not in r.stderr and e.watchdog()
+              and "pid %d" % e.pid("watchdog") in r.stdout and e.starts() == 1,
+              "on restarts only a missing watchdog and prints its pid", said(r))
+        watchdog = e.pid("watchdog")
+        send(e.pid("tunnel"), signal.SIGKILL)
+        wait_for(lambda: not e.tunnel())
+        r = e.run("on")
+        check(r.returncode == 0 and "unbound" not in r.stderr and e.tunnel()
+              and "pid %d" % e.pid("tunnel") in r.stdout and e.pid("watchdog") == watchdog,
+              "on restarts only a missing tunnel and prints its pid", said(r))
+
+
+def test_failed_start():
+    with Env() as e:
+        e.config()
+        e.write("cloudflared-fails", "")
+        r = e.run("on")
+        check(r.returncode == 1 and "cannot start" in r.stderr and "tunnel.log" in r.stderr,
+              "a tunnel that dies is reported with its log", said(r))
+        check(not e.pid("tunnel") and not e.running("__watchdog"), "no pid file or watchdog is left")
+
+
+def test_token():
+    with Env() as e:
+        token = e.write(".secrets/tunnel.tok", TOKEN + "\n")
+        e.config('AI_TUNNEL_TOKEN_FILE="~/.secrets/tunnel.tok"\n')
+        r = e.run("on")
+        out = r.stdout + r.stderr + e.run("status").stdout
+        check(e.tunnel().endswith("cloudflared tunnel --no-autoupdate run --token-file " + token),
+              "a token tunnel is given the file, not the token", e.tunnel())
+        ps = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, text=True).stdout
+        check(TOKEN not in ps, "the token is not in the process list")
+        state = "".join(e.read(os.path.join(e.state, n)) for n in os.listdir(e.state))
+        check(TOKEN not in out + state, "the token is not printed or recorded")
+        e.run("off")
+        check(not e.running("cloudflared"), "off stops a token tunnel")
+
+
+def test_environment_wins():
+    with Env() as e:
+        e.config("AI_TUNNEL_CONFIG=~/missing.yml\nAI_TUNNEL_IDLE_SECS=100\nAI_TUNNEL_NAME=fromfile\n")
+        r = e.run("on", AI_TUNNEL_CONFIG=e.yml, AI_TUNNEL_NAME="", AI_TUNNEL_IDLE_SECS="777")
+        check(r.returncode == 0 and e.tunnel().endswith("--config %s --no-autoupdate run" % e.yml),
+              "environment variables override the file, even when empty", said(r) + e.tunnel())
+        r = e.run("status")
+        check(re.search(r"idle limit: +777s", r.stdout),
+              "status shows the limit the watchdog really uses", said(r))
+        r = e.run("off")
+        check(r.returncode == 0 and not e.running("cloudflared"),
+              "off stops a tunnel started with other settings", said(r))
+
+
+def test_idle_watchdog():
+    fast = {"AI_TUNNEL_IDLE_SECS": "2", "AI_TUNNEL_CHECK_SECS": "1"}
+    for name, line in (("sshd-session", "sshd-session: someone@notty"), ("older sshd", "sshd: someone@pts/3")):
+        with Env() as e:
+            e.config()
+            e.write("ssh-sessions", line + "\n")
+            e.run("on", **fast)
+            time.sleep(4)
+            check(e.tunnel() and e.watchdog(), "an SSH session (%s) keeps the tunnel up" % name)
+            # Neither the listener nor a login that is not finished counts.
+            e.write("ssh-sessions", "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups\n"
+                                    "sshd-session: someone [priv]\n")
+            check(wait_for(lambda: not e.running("cloudflared") and not e.running("__watchdog")),
+                  "without a session the watchdog stops the tunnel and exits")
+            check(not e.pid("tunnel") and not e.pid("watchdog"), "and removes the pid files")
+            check(not e.exists("systemctl-calls"), "and never calls systemctl")
+    with Env() as e:
+        e.config()
+        e.write("ssh-sessions", "sshd-session: someone@notty\n")
+        e.run("on", **fast)
+        send(e.pid("tunnel"), signal.SIGKILL)
+        check(wait_for(lambda: not e.running("__watchdog")), "the watchdog exits when the tunnel is gone")
+
+
+def test_process_matching():
+    with Env() as e:
+        e.config()
+        other = e.spawn("tunnel", "--config", "/elsewhere/other.yml", "--no-autoupdate", "run", "example")
+        service = e.spawn("tunnel", "--no-autoupdate", "run", "--token", "x")
+        # A pid file from before a reboot can name a process that is now
+        # something else.
+        os.makedirs(e.state, exist_ok=True)
+        e.write(".local/state/ai-tunnel/tunnel.pid", "%d\n%s\n" % (
+            other.pid, "%s/cloudflared tunnel --config %s --no-autoupdate run example" % (e.bin, e.yml)))
+        r = e.run("status")
+        check(r.returncode == 1, "a reused pid is not taken for the tunnel", said(r))
+        e.run("off")
+        check(other.poll() is None, "off does not kill a reused pid")
+        e.run("on")
+        check(e.starts() == 3 and e.tunnel(), "on starts the tunnel next to unrelated ones")
+        ours = e.pid("tunnel")
+
+        os.unlink(os.path.join(e.state, "tunnel.pid"))
+        r = e.run("on")
+        check(e.pid("tunnel") == ours and e.starts() == 3, "on adopts its tunnel when the pid file is lost", said(r))
+        os.unlink(os.path.join(e.state, "tunnel.pid"))
+        os.unlink(os.path.join(e.state, "watchdog.pid"))
+        r = e.run("off")
+        check(not command_of(ours) and not e.running("__watchdog"), "off catches strays", said(r))
+        check(other.poll() is None and service.poll() is None, "unrelated cloudflared processes are left alone")
+
+
+def test_concurrent_on():
+    with Env() as e:
+        e.config()
+        env = {"HOME": e.home, "PATH": e.bin}
+        procs = [subprocess.Popen([e.script, "on"], env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL) for _ in range(4)]
+        codes = [p.wait(timeout=40) for p in procs]
+        check(codes == [0] * 4 and e.starts() == 1 and len(e.running("__watchdog")) == 1,
+              "four runs of on at once start one tunnel and one watchdog", (codes, e.starts()))
+        e.run("off")
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        os.symlink(str(dead.pid), os.path.join(e.state, "lock"))
+        r = e.run("on")
+        check(r.returncode == 0 and e.tunnel(), "a lock left by a dead process is ignored", said(r))
+
+
+def test_always_on():
+    with Env() as e:
+        e.config("AI_TUNNEL_MODE=always-on\nAI_TUNNEL_IDLE_SECS=1\nAI_TUNNEL_CHECK_SECS=1\n")
+        r = e.run("status")
+        check(r.returncode == 1 and "inactive" in r.stdout and "cloudflared-ssh" in r.stdout,
+              "status shows a stopped service and exits 1", said(r))
+        r = e.run("on")
+        check(r.returncode == 0 and "--user start cloudflared-ssh" in e.read("systemctl-calls"),
+              "on starts the stopped service", said(r))
+        r = e.run("on")
+        check(r.returncode == 0 and "already running" in r.stdout
+              and e.read("systemctl-calls").count(" start ") == 1, "a second on is a no-op", said(r))
+        time.sleep(2.5)
+        check(not e.running("__watchdog") and not e.running("cloudflared") and not e.pid("watchdog"),
+              "on never starts a watchdog or a second cloudflared")
+        r = e.run("status")
+        check(r.returncode == 0 and re.search(r"mode: +always-on", r.stdout)
+              and re.search(r"service: +cloudflared-ssh is active", r.stdout),
+              "status shows the running service and exits 0", said(r))
+        r = e.run("off")
+        check(r.returncode == 1 and "--force" in r.stderr and " stop " not in e.read("systemctl-calls"),
+              "off refuses to stop the service", said(r))
+        r = e.run("off", "--force")
+        check(r.returncode == 0 and "--user stop cloudflared-ssh" in e.read("systemctl-calls"),
+              "off --force stops it", said(r))
+        e.run("on", AI_TUNNEL_SYSTEMD_UNIT="my-tunnel")
+        check("--user start my-tunnel" in e.read("systemctl-calls"), "the unit name can be set")
+    for flag, word in (("unit-missing", "Unit not found"), ("unit-crashes", "journalctl")):
+        with Env() as e:
+            e.config("AI_TUNNEL_MODE=always-on\n")
+            e.write(flag, "")
+            r = e.run("on")
+            check(r.returncode == 1 and word in r.stderr, "on reports a service that does not start (%s)" % flag, said(r))
+
+
+def test_switch_to_always_on():
+    """A watchdog left from on-demand mode only ever stops its own tunnel."""
+    with Env() as e:
+        e.config()
+        e.run("on", AI_TUNNEL_IDLE_SECS="6", AI_TUNNEL_CHECK_SECS="1")
+        e.config("AI_TUNNEL_MODE=always-on\n")
+        e.run("on")
+        r = e.run("status")
+        check(r.returncode == 0 and "on-demand tunnel" in r.stdout, "status mentions the leftover tunnel", said(r))
+        check(wait_for(lambda: not e.running("__watchdog"), 12) and not e.running("cloudflared"),
+              "the leftover tunnel still idles out")
+        check(" stop " not in e.read("systemctl-calls") and e.read("unit-state").strip() == "active",
+              "the always-on service stays up")
+
+
+def run_one(name):
+    print(name)
+    try:
+        globals()[name]()
+    except Exception:
+        check(False, name + " ran to the end", traceback.format_exc())
+    print("%d checks, %d failed" % (checks, len(failures)))
+    return 1 if failures else 0
+
+
+def main():
+    if not os.path.exists(SCRIPT):
+        sys.exit("FAIL: %s does not exist" % SCRIPT)
+    names = [n for n in globals() if n.startswith("test_")]
+    if len(sys.argv) == 2 and sys.argv[1] in names:
+        sys.exit(run_one(sys.argv[1]))
+    if len(sys.argv) > 1:
+        sys.exit("usage: test_ai_tunnel.py [%s]" % " | ".join(names))
+
+    # The tests mostly wait, and each has a HOME of its own, so they run side by
+    # side, one process each.
+    def in_process(name):
+        return subprocess.run([sys.executable, os.path.abspath(__file__), name],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    failed = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        for name, result in zip(names, pool.map(in_process, names)):
+            print(result.stdout, flush=True)
+            if result.returncode != 0:
+                failed.append(name)
+    print("%d tests, %d failed%s" % (len(names), len(failed), ": " + ", ".join(failed) if failed else ""))
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

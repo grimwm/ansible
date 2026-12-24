@@ -1,0 +1,565 @@
+#!/usr/bin/env bash
+# Managed by Ansible: the ai_workstation role of https://github.com/grimwm/ansible
+#
+# Turn a Cloudflare Tunnel to this machine on and off by hand. See usage()
+# below, or run ai-tunnel --help. Works on Linux and macOS, and with the bash
+# 3.2 that macOS ships.
+#
+# Nothing here is specific to one machine: which tunnel to run is read from
+# ~/.config/ai-tunnel/config, a private file of yours.
+#
+# Processes are never trusted by pid alone. Each pid file also records the
+# command line that was started, and a process is only reported or stopped when
+# its command line is still that one, so a pid reused after a reboot and other
+# cloudflared processes are left alone.
+set -u
+umask 077
+
+SETTINGS="$HOME/.config/ai-tunnel/config"
+STATE="$HOME/.local/state/ai-tunnel"
+LOCK="$STATE/lock"
+ACTIVITY="$STATE/last-activity"
+SELF="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+WATCHDOG_CMD="$SELF __watchdog"
+
+usage() {
+  cat <<'USAGE'
+Usage: ai-tunnel on | off [--force] | status
+
+  ai-tunnel on       start the Cloudflare Tunnel, or say that it already runs
+  ai-tunnel off      stop it
+  ai-tunnel status   show its state; exits 1 when it is not running
+  ai-tunnel --help   show this help
+
+Modes (AI_TUNNEL_MODE):
+  on-demand   The default. "on" starts cloudflared in the background together
+              with an idle watchdog, which stops the tunnel after 30 minutes
+              without any SSH session on this machine. Nothing starts at boot.
+  always-on   The tunnel is a systemd user service that starts at boot (Linux).
+              "on" starts the service if it is stopped, and there is never an
+              idle shutdown. "off" refuses, because the service is meant to
+              stay up: "off --force" stops it until the next boot or "on".
+
+Settings are KEY=value lines in ~/.config/ai-tunnel/config, a shell file.
+Environment variables of the same name override them.
+  AI_TUNNEL_MODE          on-demand or always-on (default on-demand)
+  AI_TUNNEL_CONFIG        cloudflared configuration file of a locally managed
+                          tunnel
+  AI_TUNNEL_NAME          name or ID of that tunnel (default: the "tunnel" entry
+                          of AI_TUNNEL_CONFIG)
+  AI_TUNNEL_TOKEN_FILE    instead of AI_TUNNEL_CONFIG: file holding the token of
+                          a remotely managed tunnel
+  AI_TUNNEL_CLOUDFLARED   cloudflared binary (default: from PATH, ~/.local/bin,
+                          /opt/homebrew/bin or /usr/local/bin)
+  AI_TUNNEL_IDLE_SECS     stop after this long without SSH (default 1800)
+  AI_TUNNEL_CHECK_SECS    how often the watchdog looks (default 60)
+  AI_TUNNEL_SYSTEMD_UNIT  always-on service (default cloudflared-ssh)
+
+Logs and pid files are in ~/.local/state/ai-tunnel.
+Exit status: 0 done or running, 1 failed, refused or not running, 2 usage or
+configuration error.
+USAGE
+}
+
+die() { # exit-status message
+  echo "ai-tunnel: $2" >&2
+  exit "$1"
+}
+
+# --- settings ---------------------------------------------------------------
+
+load_settings() {
+  local key entry path
+  local overrides=()
+  for key in AI_TUNNEL_MODE AI_TUNNEL_CONFIG AI_TUNNEL_NAME AI_TUNNEL_TOKEN_FILE \
+    AI_TUNNEL_CLOUDFLARED AI_TUNNEL_IDLE_SECS AI_TUNNEL_CHECK_SECS \
+    AI_TUNNEL_SYSTEMD_UNIT; do
+    if [ -n "${!key+set}" ]; then
+      overrides+=("$key=${!key}")
+    fi
+  done
+  if [ -e "$SETTINGS" ]; then
+    set +u
+    # shellcheck source=/dev/null
+    . "$SETTINGS" || die 2 "could not load $SETTINGS"
+    set -u
+  fi
+  # An empty array counts as unset under set -u before bash 4.4.
+  for entry in ${overrides[@]+"${overrides[@]}"}; do
+    printf -v "${entry%%=*}" '%s' "${entry#*=}"
+  done
+
+  AI_TUNNEL_MODE="${AI_TUNNEL_MODE:-on-demand}"
+  AI_TUNNEL_CONFIG="${AI_TUNNEL_CONFIG:-}"
+  AI_TUNNEL_NAME="${AI_TUNNEL_NAME:-}"
+  AI_TUNNEL_TOKEN_FILE="${AI_TUNNEL_TOKEN_FILE:-}"
+  AI_TUNNEL_CLOUDFLARED="${AI_TUNNEL_CLOUDFLARED:-}"
+  AI_TUNNEL_IDLE_SECS="${AI_TUNNEL_IDLE_SECS:-1800}"
+  AI_TUNNEL_CHECK_SECS="${AI_TUNNEL_CHECK_SECS:-60}"
+  AI_TUNNEL_SYSTEMD_UNIT="${AI_TUNNEL_SYSTEMD_UNIT:-cloudflared-ssh}"
+
+  # The shell does not expand a quoted ~.
+  for key in AI_TUNNEL_CONFIG AI_TUNNEL_TOKEN_FILE AI_TUNNEL_CLOUDFLARED; do
+    path="${!key}"
+    # shellcheck disable=SC2088  # a literal ~ is what this looks for
+    case "$path" in
+      "~/"*) printf -v "$key" '%s' "$HOME/${path#??}" ;;
+    esac
+  done
+
+  case "$AI_TUNNEL_MODE" in
+    on-demand | always-on) ;;
+    *) die 2 "AI_TUNNEL_MODE is \"$AI_TUNNEL_MODE\"; use on-demand or always-on" ;;
+  esac
+}
+
+find_cloudflared() {
+  local candidate
+  if [ -n "$AI_TUNNEL_CLOUDFLARED" ]; then
+    echo "$AI_TUNNEL_CLOUDFLARED"
+    return
+  fi
+  for candidate in "$(command -v cloudflared)" "$HOME/.local/bin/cloudflared" \
+    /opt/homebrew/bin/cloudflared /usr/local/bin/cloudflared; do
+    if [ -x "$candidate" ]; then
+      echo "$candidate"
+      return
+    fi
+  done
+}
+
+# Work out the cloudflared command from the settings. Sets TUNNEL_ARGV and
+# TUNNEL_CMD, the same command as ps shows it, or PROBLEM when the settings do
+# not describe a tunnel. "off" and "status" work without a complete
+# configuration, so only "on" stops at a problem.
+TUNNEL_ARGV=()
+TUNNEL_CMD=""
+PROBLEM=""
+resolve_tunnel() {
+  local cloudflared
+  if [ -z "$AI_TUNNEL_CONFIG$AI_TUNNEL_TOKEN_FILE" ]; then
+    PROBLEM="no tunnel is configured: set AI_TUNNEL_CONFIG or AI_TUNNEL_TOKEN_FILE in $SETTINGS (see ai-tunnel --help)"
+    return
+  elif [ -n "$AI_TUNNEL_CONFIG" ] && [ -n "$AI_TUNNEL_TOKEN_FILE" ]; then
+    PROBLEM="both AI_TUNNEL_CONFIG and AI_TUNNEL_TOKEN_FILE are set; use one"
+    return
+  fi
+
+  cloudflared="$(find_cloudflared)"
+  if [ -z "$cloudflared" ]; then
+    PROBLEM="cloudflared not found; install it or set AI_TUNNEL_CLOUDFLARED"
+    return
+  elif [ ! -x "$cloudflared" ]; then
+    PROBLEM="AI_TUNNEL_CLOUDFLARED: $cloudflared is not an executable file"
+    return
+  fi
+
+  if [ -n "$AI_TUNNEL_CONFIG" ]; then
+    [ -r "$AI_TUNNEL_CONFIG" ] || PROBLEM="AI_TUNNEL_CONFIG: cannot read $AI_TUNNEL_CONFIG"
+    TUNNEL_ARGV=("$cloudflared" tunnel --config "$AI_TUNNEL_CONFIG" --no-autoupdate run)
+    [ -z "$AI_TUNNEL_NAME" ] || TUNNEL_ARGV+=("$AI_TUNNEL_NAME")
+  else
+    if [ ! -r "$AI_TUNNEL_TOKEN_FILE" ]; then
+      PROBLEM="AI_TUNNEL_TOKEN_FILE: cannot read $AI_TUNNEL_TOKEN_FILE"
+    elif [ ! -s "$AI_TUNNEL_TOKEN_FILE" ]; then
+      PROBLEM="AI_TUNNEL_TOKEN_FILE: $AI_TUNNEL_TOKEN_FILE is empty"
+    fi
+    # cloudflared reads the file itself: with --token the secret would be on
+    # the command line, where every user of the machine can see it.
+    TUNNEL_ARGV=("$cloudflared" tunnel --no-autoupdate run --token-file "$AI_TUNNEL_TOKEN_FILE")
+  fi
+  TUNNEL_CMD="${TUNNEL_ARGV[*]}"
+}
+
+require_seconds() { # name
+  case "${!1}" in
+    "" | 0* | *[!0-9]*) die 2 "$1 is \"${!1}\"; use a whole number of seconds, 1 or more" ;;
+  esac
+}
+
+# --- processes --------------------------------------------------------------
+
+# Is this command line, as shown by ps, the one that was started? A script is
+# shown with its interpreter in front.
+same_command() { # shown started
+  [ -n "$2" ] && { [ "$1" = "$2" ] || [ "${1#* }" = "$2" ]; }
+}
+
+record() { # name pid command [idle-limit]
+  printf '%s\n' "$2" "$3" "${4:-}" >"$STATE/$1.pid.new" &&
+    mv -f "$STATE/$1.pid.new" "$STATE/$1.pid"
+}
+
+recorded() { # name line-number
+  local pid="" cmd="" idle=""
+  [ -r "$STATE/$1.pid" ] || return 1
+  { IFS= read -r pid; IFS= read -r cmd; IFS= read -r idle; } <"$STATE/$1.pid"
+  case "$2" in
+    1) echo "$pid" ;;
+    2) echo "$cmd" ;;
+    3) echo "$idle" ;;
+  esac
+}
+
+forget() { # name
+  rm -f "${STATE:?}/$1.pid"
+}
+
+# Print the pid from a pid file if that process is still the one recorded. -ww
+# because ps on macOS otherwise cuts the command to the terminal width.
+recorded_pid() { # name
+  local pid
+  pid="$(recorded "$1" 1)" || return 1
+  case "$pid" in
+    "" | 0* | *[!0-9]*) return 1 ;;
+  esac
+  same_command "$(ps -ww -p "$pid" -o command= 2>/dev/null)" "$(recorded "$1" 2)" || return 1
+  echo "$pid"
+}
+
+# Print the pids of this user's processes that run exactly this command.
+pids_running() { # command
+  local pid uid cmd
+  [ -n "$1" ] || return 0
+  ps -axww -o pid= -o uid= -o command= 2>/dev/null | while read -r pid uid cmd; do
+    if [ "$uid" = "$EUID" ] && same_command "$cmd" "$1"; then
+      echo "$pid"
+    fi
+  done
+}
+
+# The tunnel from the pid file or, when that is lost, one running the same
+# command.
+tunnel_pid() {
+  local pid
+  recorded_pid tunnel && return
+  pid="$(pids_running "$TUNNEL_CMD")"
+  [ -n "$pid" ] && echo "${pid%%$'\n'*}"
+}
+
+# Start a command that outlives this script and the SSH session it runs in.
+# Sets STARTED_PID right away: $! is only reliable directly after the command.
+# setsid and nohup replace themselves with the command, so the pid stays.
+STARTED_PID=""
+start_detached() { # log command...
+  local log="$1"
+  shift
+  # Keep the previous log, so the logs cannot grow for ever.
+  [ ! -s "$log" ] || mv -f "$log" "$log.1"
+  if command -v setsid >/dev/null 2>&1; then
+    setsid nohup "$@" >"$log" 2>&1 </dev/null &
+    STARTED_PID=$!
+  else
+    nohup "$@" >"$log" 2>&1 </dev/null &
+    STARTED_PID=$!
+  fi
+}
+
+stop_pid() { # pid
+  local tries=0
+  kill "$1" 2>/dev/null
+  while kill -0 "$1" 2>/dev/null; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 25 ]; then
+      kill -9 "$1" 2>/dev/null
+      return
+    fi
+    sleep 0.2
+  done
+}
+
+# Stop the recorded process and any other that runs the same command.
+stop_all() { # name command
+  local pid pids
+  pids="$(recorded_pid "$1"; pids_running "$2")"
+  if [ -z "$pids" ]; then
+    echo "$1 was not running"
+  fi
+  for pid in $pids; do
+    # The recorded process is listed twice when it also runs this command.
+    if kill -0 "$pid" 2>/dev/null; then
+      stop_pid "$pid"
+      echo "$1 stopped (pid $pid)"
+    fi
+  done
+  forget "$1"
+}
+
+# One change at a time, so two runs of "on" cannot start two tunnels. The lock
+# is a symbolic link to the pid holding it: created in one step, and a lock left
+# by a process that died can be told apart.
+lock() {
+  local holder tries=0
+  until ln -s "$$" "$LOCK" 2>/dev/null; do
+    tries=$((tries + 1))
+    [ "$tries" -le 150 ] || return 1
+    holder="$(readlink "$LOCK" 2>/dev/null)"
+    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+      rm -f "${LOCK:?}"
+    else
+      sleep 0.2
+    fi
+  done
+  trap 'rm -f "${LOCK:?}"' EXIT
+}
+
+unlock() {
+  rm -f "${LOCK:?}"
+  trap - EXIT
+}
+
+prepare_state() {
+  { mkdir -p "$STATE" && chmod 700 "$STATE"; } || die 1 "cannot use $STATE"
+  lock || die 1 "another ai-tunnel is still busy; if not, remove $LOCK"
+}
+
+# --- idle watchdog ----------------------------------------------------------
+
+# Seconds since the last activity. GNU stat takes -c, the macOS one -f.
+idle_seconds() {
+  local stamp
+  stamp="$(stat -c %Y "$ACTIVITY" 2>/dev/null || stat -f %m "$ACTIVITY" 2>/dev/null)" || return 1
+  echo $(($(date +%s) - stamp))
+}
+
+# ps shows one sshd process per open session, as "sshd-session: user@pts/0" or,
+# before OpenSSH 9.8, "sshd: user@pts/0". The listener and the "[priv]"
+# processes do not match. When ps fails nobody knows, so assume a session.
+ssh_session_open() {
+  local processes
+  processes="$(ps -axww -o command=)" || return 0
+  grep -Eq '^sshd(-session)?: [^ ]+@' <<<"$processes"
+}
+
+say() {
+  echo "$(date '+%F %T') $*"
+}
+
+# Runs in the background for as long as the tunnel does. It only ever stops the
+# process in tunnel.pid, never a systemd service.
+watchdog() {
+  local idle
+  say "watchdog started: idle limit ${AI_TUNNEL_IDLE_SECS}s, checking every ${AI_TUNNEL_CHECK_SECS}s"
+  while :; do
+    sleep "$AI_TUNNEL_CHECK_SECS"
+    if ! recorded_pid tunnel >/dev/null; then
+      say "the tunnel is not running any more"
+      break
+    fi
+    if ssh_session_open; then
+      touch "$ACTIVITY"
+      continue
+    fi
+    idle="$(idle_seconds)" || { touch "$ACTIVITY"; continue; }
+    [ "$idle" -ge "$AI_TUNNEL_IDLE_SECS" ] || continue
+
+    # "ai-tunnel on" may have run in the meantime and counts as activity.
+    lock || continue
+    idle="$(idle_seconds)" || idle=0
+    if [ "$idle" -ge "$AI_TUNNEL_IDLE_SECS" ]; then
+      say "no SSH session for ${idle}s"
+      say "$(stop_all tunnel "")"
+      forget watchdog
+      unlock
+      return
+    fi
+    unlock
+  done
+  if [ "$(recorded watchdog 1)" = "$$" ]; then
+    forget watchdog
+  fi
+}
+
+# --- on-demand mode ---------------------------------------------------------
+
+on_demand_on() {
+  local pid
+  [ -z "$PROBLEM" ] || die 2 "$PROBLEM"
+  require_seconds AI_TUNNEL_IDLE_SECS
+  require_seconds AI_TUNNEL_CHECK_SECS
+  prepare_state
+
+  # Turning it on counts as activity, which leaves time for the first login.
+  touch "$ACTIVITY"
+
+  if pid="$(tunnel_pid)"; then
+    echo "tunnel already running (pid $pid)"
+    recorded_pid tunnel >/dev/null || record tunnel "$pid" "$TUNNEL_CMD"
+    if [ "$(recorded tunnel 2)" != "$TUNNEL_CMD" ]; then
+      echo "it was started with other settings; run ai-tunnel off, then on, to apply yours"
+    fi
+  else
+    start_detached "$STATE/tunnel.log" "${TUNNEL_ARGV[@]}"
+    pid="$STARTED_PID"
+    record tunnel "$pid" "$TUNNEL_CMD"
+    # cloudflared exits within a moment when its configuration is wrong.
+    for _ in 1 2 3 4 5 6; do
+      sleep 0.5
+      kill -0 "$pid" 2>/dev/null || break
+    done
+    if ! recorded_pid tunnel >/dev/null; then
+      forget tunnel
+      echo "ai-tunnel: the tunnel did not start; from $STATE/tunnel.log:" >&2
+      tail -n 20 "$STATE/tunnel.log" >&2
+      exit 1
+    fi
+    echo "tunnel started (pid $pid)"
+  fi
+
+  if pid="$(recorded_pid watchdog)"; then
+    echo "watchdog already running (pid $pid, idle limit $(recorded watchdog 3)s)"
+  else
+    for pid in $(pids_running "$WATCHDOG_CMD"); do
+      stop_pid "$pid"
+    done
+    export AI_TUNNEL_IDLE_SECS AI_TUNNEL_CHECK_SECS
+    start_detached "$STATE/watchdog.log" "$SELF" __watchdog
+    pid="$STARTED_PID"
+    record watchdog "$pid" "$WATCHDOG_CMD" "$AI_TUNNEL_IDLE_SECS"
+    echo "watchdog started (pid $pid, idle limit ${AI_TUNNEL_IDLE_SECS}s)"
+  fi
+}
+
+on_demand_off() {
+  # Run over the tunnel itself, this loses its terminal halfway: carry on.
+  trap '' HUP
+  prepare_state
+  stop_all tunnel "$TUNNEL_CMD"
+  stop_all watchdog "$WATCHDOG_CMD"
+}
+
+show() { # label value
+  printf '%-15s%s\n' "$1:" "$2"
+}
+
+on_demand_status() {
+  local pid idle limit="$AI_TUNNEL_IDLE_SECS" rc=0
+  show mode "on-demand"
+  if pid="$(tunnel_pid)"; then
+    show tunnel "running (pid $pid)"
+  else
+    show tunnel "not running"
+    [ -z "$PROBLEM" ] || show problem "$PROBLEM"
+    rc=1
+  fi
+  if pid="$(recorded_pid watchdog)"; then
+    show watchdog "running (pid $pid)"
+    limit="$(recorded watchdog 3)"
+  elif [ "$rc" = 0 ]; then
+    show watchdog "not running, so no idle shutdown; ai-tunnel on starts it"
+  else
+    show watchdog "not running"
+  fi
+  if idle="$(idle_seconds)"; then
+    show "last activity" "${idle}s ago"
+  else
+    show "last activity" "none"
+  fi
+  show "idle limit" "${limit}s"
+  show logs "$STATE"
+  return "$rc"
+}
+
+# --- always-on mode ---------------------------------------------------------
+
+require_systemd() {
+  command -v systemctl >/dev/null 2>&1 ||
+    die 2 "always-on mode needs a systemd user service, and this machine has no systemd; set AI_TUNNEL_MODE=on-demand"
+  # Not every way of logging in sets this, and systemctl --user needs it.
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$EUID" ]; then
+    export XDG_RUNTIME_DIR="/run/user/$EUID"
+  fi
+}
+
+service_state() {
+  local state
+  state="$(systemctl --user is-active "$AI_TUNNEL_SYSTEMD_UNIT")"
+  echo "${state:-unknown}"
+}
+
+always_on_on() {
+  local state
+  if [ "$(service_state)" = active ]; then
+    echo "service $AI_TUNNEL_SYSTEMD_UNIT already running"
+    return
+  fi
+  systemctl --user start "$AI_TUNNEL_SYSTEMD_UNIT" ||
+    die 1 "could not start the systemd user service $AI_TUNNEL_SYSTEMD_UNIT"
+  sleep 2
+  state="$(service_state)"
+  [ "$state" = active ] ||
+    die 1 "service $AI_TUNNEL_SYSTEMD_UNIT is $state; see journalctl --user -u $AI_TUNNEL_SYSTEMD_UNIT"
+  echo "service $AI_TUNNEL_SYSTEMD_UNIT started"
+}
+
+always_on_off() { # force
+  [ "$1" = 1 ] ||
+    die 1 "not stopping $AI_TUNNEL_SYSTEMD_UNIT: this machine's tunnel is always-on. To stop it anyway, run ai-tunnel off --force"
+  trap '' HUP
+  systemctl --user stop "$AI_TUNNEL_SYSTEMD_UNIT" ||
+    die 1 "could not stop the systemd user service $AI_TUNNEL_SYSTEMD_UNIT"
+  echo "service $AI_TUNNEL_SYSTEMD_UNIT stopped until the next boot or ai-tunnel on"
+  # Left over from before the mode was changed.
+  if recorded_pid tunnel >/dev/null; then
+    on_demand_off
+  fi
+}
+
+always_on_status() {
+  local state pid
+  state="$(service_state)"
+  show mode "always-on"
+  show service "$AI_TUNNEL_SYSTEMD_UNIT is $state"
+  show "idle limit" "none"
+  if pid="$(recorded_pid tunnel)"; then
+    show "also running" "an on-demand tunnel (pid $pid) from before the mode was changed"
+  fi
+  [ "$state" = active ]
+}
+
+# --- command line -----------------------------------------------------------
+
+command="${1:-}"
+force=0
+case "$command" in
+  -h | --help | help)
+    usage
+    exit 0
+    ;;
+  __watchdog)
+    watchdog
+    exit 0
+    ;;
+  on | off | status)
+    shift
+    if [ "$command" = off ] && [ "${1:-}" = --force ]; then
+      force=1
+      shift
+    fi
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
+if [ "$#" -gt 0 ]; then
+  usage >&2
+  exit 2
+fi
+
+load_settings
+if [ "$AI_TUNNEL_MODE" = always-on ]; then
+  require_systemd
+  case "$command" in
+    on) always_on_on ;;
+    off) always_on_off "$force" ;;
+    status) always_on_status ;;
+  esac
+else
+  resolve_tunnel
+  case "$command" in
+    on) on_demand_on ;;
+    off) on_demand_off ;;
+    status) on_demand_status ;;
+  esac
+fi
