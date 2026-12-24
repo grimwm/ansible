@@ -201,6 +201,18 @@ recorded() { # name line-number
   esac
 }
 
+# Read pid and command in one go, because the file can disappear at any moment.
+# Sets RECORDED_PID and RECORDED_CMD, or neither when the record is incomplete.
+RECORDED_PID=""
+RECORDED_CMD=""
+read_record() { # name
+  local pid="" cmd=""
+  { IFS= read -r pid; IFS= read -r cmd; } 2>/dev/null <"$STATE/$1.pid"
+  [ -n "$pid" ] && [ -n "$cmd" ] || return 1
+  RECORDED_PID="$pid"
+  RECORDED_CMD="$cmd"
+}
+
 forget() { # name
   rm -f "${STATE:?}/$1.pid"
 }
@@ -285,12 +297,19 @@ stop_pid() { # pid
   done
 }
 
-# Stop the recorded process and any other that runs the same command. Returns 2
-# without changing anything when ps fails.
-stop_all() { # name command
-  local pid pids others
+# Stop the recorded process and any other that runs the same command. When the
+# record is lost, known-pid is stopped instead if it still runs known-command.
+# Returns 2 without changing anything when ps fails.
+stop_all() { # name command [known-pid known-command]
+  local pid pids others rc
   pids="$(recorded_pid "$1")"
-  [ "$?" != 2 ] || return 2
+  rc=$?
+  if [ "$rc" = 1 ] && [ "$#" -gt 2 ]; then
+    still_runs "$3" "$4"
+    rc=$?
+    [ "$rc" != 0 ] || pids="$3"
+  fi
+  [ "$rc" != 2 ] || return 2
   others="$(pids_running "$2")" || return 2
   if [ -z "$pids$others" ]; then
     echo "$1 was not running"
@@ -366,12 +385,12 @@ say() {
 }
 
 # Runs in the background for as long as the tunnel does. It only ever stops the
-# process in tunnel.pid, never a systemd service. It remembers that process, so
-# that it can record it again when tunnel.pid is lost.
+# process in tunnel.pid, never a systemd service. It remembers that process in
+# RECORDED_PID and RECORDED_CMD, so that it can record it again, or stop it, when
+# tunnel.pid is lost.
 watchdog() {
-  local idle rc result pid cmd
-  pid="$(recorded tunnel 1)"
-  cmd="$(recorded tunnel 2)"
+  local idle rc result
+  read_record tunnel
   say "watchdog started: idle limit ${AI_TUNNEL_IDLE_SECS}s, checking every ${AI_TUNNEL_CHECK_SECS}s"
   while :; do
     sleep "$AI_TUNNEL_CHECK_SECS"
@@ -384,11 +403,11 @@ watchdog() {
       recorded_pid tunnel >/dev/null
       rc=$?
       if [ "$rc" = 1 ]; then
-        still_runs "$pid" "$cmd"
+        still_runs "$RECORDED_PID" "$RECORDED_CMD"
         rc=$?
         if [ "$rc" = 0 ]; then
-          say "tunnel.pid was lost; recording the tunnel again (pid $pid)"
-          record tunnel "$pid" "$cmd"
+          say "tunnel.pid was lost; recording the tunnel again (pid $RECORDED_PID)"
+          record tunnel "$RECORDED_PID" "$RECORDED_CMD"
         fi
       fi
       if [ "$rc" = 1 ]; then
@@ -403,8 +422,8 @@ watchdog() {
       say "$PS_FAILED; trying again"
       continue
     fi
-    pid="$(recorded tunnel 1)"
-    cmd="$(recorded tunnel 2)"
+    # "ai-tunnel on" may have replaced the tunnel.
+    read_record tunnel
     if ssh_session_open; then
       touch "$ACTIVITY"
       continue
@@ -412,12 +431,18 @@ watchdog() {
     idle="$(idle_seconds)" || { touch "$ACTIVITY"; continue; }
     [ "$idle" -ge "$AI_TUNNEL_IDLE_SECS" ] || continue
 
-    # "ai-tunnel on" may have run in the meantime and counts as activity.
+    # Waiting for the lock takes time. Someone may have logged in by now, and
+    # "ai-tunnel on" may have run, which counts as activity.
     lock || continue
+    if ssh_session_open; then
+      touch "$ACTIVITY"
+      unlock
+      continue
+    fi
     idle="$(idle_seconds)" || idle=0
     if [ "$idle" -ge "$AI_TUNNEL_IDLE_SECS" ]; then
       say "no SSH session for ${idle}s"
-      if result="$(stop_all tunnel "")"; then
+      if result="$(stop_all tunnel "" "$RECORDED_PID" "$RECORDED_CMD")"; then
         say "$result"
         forget watchdog
         unlock
@@ -441,14 +466,13 @@ on_demand_on() {
   # Turning it on counts as activity, which leaves time for the first login.
   touch "$ACTIVITY"
 
-  # Look at everything first, so that a failing ps leaves all as it was. A
-  # watchdog only exits while it holds the lock, so not between here and below.
+  # Look at everything first, so that a failing ps leaves all as it was.
   pid="$(tunnel_pid)"
   tunnel_rc=$?
-  watchdog_pid="$(recorded_pid watchdog)"
+  recorded_pid watchdog >/dev/null
   watchdog_rc=$?
   if [ "$tunnel_rc" = 2 ] || [ "$watchdog_rc" = 2 ] ||
-    ! strays="$(pids_running "$WATCHDOG_CMD")"; then
+    ! pids_running "$WATCHDOG_CMD" >/dev/null; then
     die 1 "$PS_FAILED; nothing was started"
   fi
 
@@ -478,6 +502,12 @@ on_demand_on() {
     echo "tunnel started (pid $pid)"
   fi
 
+  # Look again: the watchdog may have been killed while the tunnel started.
+  watchdog_pid="$(recorded_pid watchdog)"
+  watchdog_rc=$?
+  if [ "$watchdog_rc" = 2 ] || ! strays="$(pids_running "$WATCHDOG_CMD")"; then
+    die 1 "$PS_FAILED; the tunnel is running (pid $pid), but no watchdog was started; run ai-tunnel on again"
+  fi
   if [ "$watchdog_rc" = 0 ]; then
     echo "watchdog already running (pid $watchdog_pid, idle limit $(recorded watchdog 3)s)"
   else

@@ -42,13 +42,21 @@ echo "$$" >>"$HOME/cloudflared-starts"
 while :; do sleep 0.2; done
 """
 
+# A test can have something happen right after ps looked at one process or at all
+# of them, by writing the shell file after-ps-one or after-ps-all.
 FAKE_PS = """#!/usr/bin/env bash
 [ ! -e "$HOME/ps-fails" ] || exit 1
 case " $* " in
-  *" -p "*) exec "{ps}" "$@" ;;
+  *" -p "*)
+    "{ps}" "$@"
+    rc=$?
+    [ ! -e "$HOME/after-ps-one" ] || . "$HOME/after-ps-one"
+    exit "$rc" ;;
 esac
 "{ps}" "$@" | grep -Ev '^sshd'
 [ ! -e "$HOME/ssh-sessions" ] || cat "$HOME/ssh-sessions"
+[ ! -e "$HOME/after-ps-all" ] || . "$HOME/after-ps-all"
+exit 0
 """
 
 # Keeps the unit state in a file and logs every call.
@@ -530,6 +538,97 @@ def test_watchdog_keeps_a_tunnel_without_pid_file():
         send(tunnel, signal.SIGKILL)
         check(wait_for(lambda: not e.running("__watchdog")) and not e.pid("tunnel"),
               "without the pid file and the tunnel the watchdog exits")
+
+
+def test_watchdog_remembers_its_tunnel():
+    """tunnel.pid can disappear at any moment, also right after a check."""
+    with Env() as e:
+        e.config()
+        e.write("ssh-sessions", "sshd-session: someone@notty\n")
+        e.run("on", **FAST)
+        tunnel = e.pid("tunnel")
+        e.write("after-ps-one", 'rm -f "$HOME/.local/state/ai-tunnel/tunnel.pid" "$HOME/after-ps-one"\n')
+        check(wait_for(lambda: not e.exists("after-ps-one")), "tunnel.pid is lost right after a check")
+        check(wait_for(lambda: e.pid("tunnel") == tunnel) and e.watchdog(),
+              "the watchdog still knows its tunnel and records it again")
+
+
+def test_idle_stop_without_pid_file():
+    with Env() as e:
+        e.config()
+        # Lost each time the watchdog looks for SSH sessions, so also just before
+        # it stops the tunnel.
+        e.run("on", **FAST)
+        tunnel = e.pid("tunnel")
+        other = e.spawn("tunnel", "--config", e.yml, "--no-autoupdate", "run", "example")
+        e.write("after-ps-all", 'rm -f "$HOME/.local/state/ai-tunnel/tunnel.pid"\n')
+        check(wait_for(lambda: not e.running("__watchdog")) and not command_of(tunnel),
+              "the idle stop does not need tunnel.pid", e.read(".local/state/ai-tunnel/watchdog.log"))
+        check(other.poll() is None, "and leaves another process with the same command alone")
+        check(not e.pid("tunnel") and not e.pid("watchdog"), "and removes the pid files")
+    with Env() as e:
+        e.config()
+        # Once the watchdog holds the lock, tunnel.pid is lost and ps fails.
+        e.write("after-ps-all", """if [ -L "$HOME/.local/state/ai-tunnel/lock" ] && [ -e "$HOME/armed" ]; then
+  rm -f "$HOME/.local/state/ai-tunnel/tunnel.pid" "$HOME/armed"
+  touch "$HOME/ps-fails"
+fi
+""")
+        e.run("on", **FAST)
+        tunnel = e.pid("tunnel")
+        e.write("armed", "")
+        check(wait_for(lambda: e.exists("ps-fails")), "ps fails during the idle stop")
+        time.sleep(1.5)
+        check(command_of(tunnel) and e.watchdog(), "the watchdog does not take that for a stopped tunnel",
+              e.read(".local/state/ai-tunnel/watchdog.log"))
+        e.remove("ps-fails")
+        check(wait_for(lambda: not e.running("__watchdog")) and not command_of(tunnel),
+              "and stops the tunnel once ps works again")
+
+
+def test_login_while_waiting_for_the_lock():
+    with Env() as e:
+        e.config()
+        e.run("on", **FAST)
+        lock = os.path.join(e.state, "lock")
+        os.symlink(str(os.getpid()), lock)
+        time.sleep(4)  # by now the watchdog has seen no session and wants the lock
+        e.write("ssh-sessions", "sshd-session: someone@notty\n")
+        os.unlink(lock)
+        time.sleep(2.5)
+        check(e.tunnel() and e.watchdog(), "a login just before the idle stop keeps the tunnel up",
+              e.read(".local/state/ai-tunnel/watchdog.log"))
+        check(time.time() - os.stat(os.path.join(e.state, "last-activity")).st_mtime < 3,
+              "and counts as activity")
+        e.remove("ssh-sessions")
+        check(wait_for(lambda: not e.running("cloudflared") and not e.running("__watchdog")),
+              "without the session the tunnel still idles out")
+
+
+def test_watchdog_dies_while_the_tunnel_starts():
+    for ps_fails in (False, True):
+        with Env() as e:
+            e.config()
+            e.run("on")
+            send(e.pid("tunnel"), signal.SIGKILL)
+            wait_for(lambda: not e.tunnel())
+            old = e.pid("watchdog")
+            proc = subprocess.Popen([e.script, "on"], env={"HOME": e.home, "PATH": e.bin}, text=True,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            wait_for(lambda: e.starts() == 2)
+            if ps_fails:
+                e.write("ps-fails", "")
+            send(old, signal.SIGKILL)
+            out, err = proc.communicate(timeout=30)
+            detail = "exit %d\n%s%s" % (proc.returncode, out, err)
+            if ps_fails:
+                check(proc.returncode == 1 and "ps failed" in err and "tunnel started" in out
+                      and "watchdog" not in out and e.tunnel() and not e.running("__watchdog"),
+                      "when ps fails after the start, on says so and starts no watchdog", detail)
+            else:
+                check(proc.returncode == 0 and "watchdog started" in out and e.watchdog()
+                      and e.pid("watchdog") != old and len(e.running("__watchdog")) == 1,
+                      "on replaces a watchdog that died while the tunnel started", detail)
 
 
 def test_config_template():
