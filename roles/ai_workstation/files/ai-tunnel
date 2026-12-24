@@ -288,14 +288,22 @@ stop_all() { # name command
 # One change at a time, so two runs of "on" cannot start two tunnels. The lock
 # is a symbolic link to the pid holding it: created in one step, and a lock left
 # by a process that died can be told apart.
+lock_is_stale() {
+  local holder
+  holder="$(readlink "$LOCK" 2>/dev/null)"
+  [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null
+}
+
 lock() {
-  local holder tries=0
+  local tries=0
   until ln -s "$$" "$LOCK" 2>/dev/null; do
     tries=$((tries + 1))
     [ "$tries" -le 150 ] || return 1
-    holder="$(readlink "$LOCK" 2>/dev/null)"
-    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
-      rm -f "${LOCK:?}"
+    # Only one run at a time may remove a stale lock, and it looks again first:
+    # by then another run may have replaced it with a lock of its own.
+    if lock_is_stale && ln -s "$$" "$LOCK.stale" 2>/dev/null; then
+      ! lock_is_stale || rm -f "${LOCK:?}"
+      rm -f "${LOCK:?}.stale"
     else
       sleep 0.2
     fi
@@ -310,7 +318,7 @@ unlock() {
 
 prepare_state() {
   { mkdir -p "$STATE" && chmod 700 "$STATE"; } || die 1 "cannot use $STATE"
-  lock || die 1 "another ai-tunnel is still busy; if not, remove $LOCK"
+  lock || die 1 "another ai-tunnel is still busy; if not, remove $LOCK and $LOCK.stale"
 }
 
 # --- idle watchdog ----------------------------------------------------------
@@ -343,8 +351,16 @@ watchdog() {
   while :; do
     sleep "$AI_TUNNEL_CHECK_SECS"
     if ! recorded_pid tunnel >/dev/null; then
-      say "the tunnel is not running any more"
-      break
+      # "ai-tunnel on" may be replacing it, and counts on this watchdog if it
+      # sees it running: look again once nothing else is changing.
+      lock || continue
+      if ! recorded_pid tunnel >/dev/null; then
+        say "the tunnel is not running any more"
+        [ "$(recorded watchdog 1)" != "$$" ] || forget watchdog
+        unlock
+        return
+      fi
+      unlock
     fi
     if ssh_session_open; then
       touch "$ACTIVITY"
@@ -365,9 +381,6 @@ watchdog() {
     fi
     unlock
   done
-  if [ "$(recorded watchdog 1)" = "$$" ]; then
-    forget watchdog
-  fi
 }
 
 # --- on-demand mode ---------------------------------------------------------

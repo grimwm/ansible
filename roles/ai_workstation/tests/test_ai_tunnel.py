@@ -94,7 +94,7 @@ def wait_for(condition, timeout=8.0):
 
 def command_of(pid):
     """Command line of a live process, or an empty string."""
-    out = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "stat=,command="],
+    out = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "stat=", "-o", "command="],
                          capture_output=True, text=True).stdout.strip()
     return "" if not out or out.startswith("Z") else out.split(None, 1)[1]
 
@@ -126,7 +126,9 @@ class Env:
         self.install("cloudflared", FAKE_CLOUDFLARED)
         self.install("ps", FAKE_PS.format(ps=shutil.which("ps")))
         if macos:
-            self.install("stat", FAKE_BSD_STAT.format(stat=shutil.which("stat")))
+            # A real Mac already has this stat.
+            if subprocess.run(["stat", "-c", "%Y", "/"], capture_output=True).returncode == 0:
+                self.install("stat", FAKE_BSD_STAT.format(stat=shutil.which("stat")))
         else:
             self.install("systemctl", FAKE_SYSTEMCTL)
         self.script = os.path.join(self.bin, "ai-tunnel")
@@ -142,7 +144,7 @@ class Env:
         for proc in self.others:
             proc.kill()
             proc.wait()
-        out = subprocess.run(["ps", "-axww", "-o", "pid=,command="],
+        out = subprocess.run(["ps", "-axww", "-o", "pid=", "-o", "command="],
                              capture_output=True, text=True).stdout
         for line in out.splitlines():
             pid, _, cmd = line.strip().partition(" ")
@@ -207,7 +209,7 @@ class Env:
 
     def running(self, needle):
         """Pids of live processes of this HOME whose command has needle."""
-        out = subprocess.run(["ps", "-axww", "-o", "pid=,stat=,command="],
+        out = subprocess.run(["ps", "-axww", "-o", "pid=", "-o", "stat=", "-o", "command="],
                              capture_output=True, text=True).stdout
         found = []
         for line in out.splitlines():
@@ -470,6 +472,48 @@ def test_concurrent_on():
         os.symlink(str(dead.pid), os.path.join(e.state, "lock"))
         r = e.run("on")
         check(r.returncode == 0 and e.tunnel(), "a lock left by a dead process is ignored", said(r))
+
+
+def test_stale_lock_is_removed_once():
+    """Two runs that both see a dead holder must not both take the lock."""
+    with Env() as e:
+        e.config()
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        os.makedirs(e.state)
+        lock = os.path.join(e.state, "lock")
+        os.symlink(str(dead.pid), lock)
+        # Another run (this test) is just removing the stale lock.
+        os.symlink(str(os.getpid()), lock + ".stale")
+        proc = subprocess.Popen([e.script, "on"], env={"HOME": e.home, "PATH": e.bin},
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        time.sleep(1.5)
+        check(e.starts() == 0 and os.readlink(lock) == str(dead.pid),
+              "a stale lock is left to the run that is removing it")
+        os.unlink(lock + ".stale")
+        check(proc.wait(timeout=20) == 0 and e.starts() == 1, "and on goes ahead afterwards")
+        check(not [n for n in os.listdir(e.state) if n.startswith("lock")], "no lock is left")
+
+
+def test_watchdog_keeps_a_replaced_tunnel():
+    """A tunnel replaced while the watchdog is about to exit stays watched."""
+    with Env() as e:
+        e.config()
+        e.run("on", AI_TUNNEL_CHECK_SECS="1")
+        lock = os.path.join(e.state, "lock")
+        os.symlink(str(os.getpid()), lock)  # as a running "ai-tunnel on" would
+        record = e.read(".local/state/ai-tunnel/tunnel.pid").split("\n", 1)[1]
+        send(e.pid("tunnel"), signal.SIGKILL)
+        time.sleep(2.5)
+        new = e.spawn("tunnel", "--config", e.yml, "--no-autoupdate", "run", "example")
+        e.write(".local/state/ai-tunnel/tunnel.pid", "%d\n%s" % (new.pid, record))
+        os.unlink(lock)
+        time.sleep(2.5)
+        check(e.tunnel() and e.watchdog(), "the watchdog stays with the new tunnel")
+        new.kill()
+        new.wait()
+        check(wait_for(lambda: not e.running("__watchdog")) and not e.pid("watchdog"),
+              "and exits when that one is gone")
 
 
 def test_always_on():
