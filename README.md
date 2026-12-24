@@ -93,7 +93,7 @@ you pass `dev_machine=true` (which is what `make provision-dev` does).
 | `nvim` | yes | Installs Neovim — apt/dnf on Linux, Homebrew on macOS, winget on Windows — plus the tree-sitter CLI, ripgrep and fd on Linux and macOS (and lazygit on macOS). Where a Linux distribution's Neovim is older than LazyVim needs, the official release goes into `~/.local/nvim`. Deploys a [LazyVim](https://www.lazyvim.org) configuration to `~/.config/nvim` or `%LOCALAPPDATA%\nvim`; see [Neovim](#neovim). |
 | `git` | yes | Sets global git config on Unix: identity (only if `git_user_name`/`git_user_email` are set), aliases (`st`, `ci`, `co`, `br`, `amend`, `unstage`, `last`), `init.defaultBranch=main`, merge-on-pull, colored output, and prune-on-fetch. Deploys a git-aware prompt to `~/.zshrc.d/` and `~/.bashrc.d/`. |
 | `tmux` | | Installs tmux — apt/dnf on Linux, Homebrew on macOS, MSYS2 via winget on Windows — and deploys `tmux.conf`. On Linux with systemd it also adds a drop-in for every `tmux-spawn-*.scope`: a pane survives an OOM kill of one of its processes, and a pane is capped at 75% of RAM. |
-| `ai_workstation` | | Opt-in. With `ai_workstation_enabled=true`, deploys `ai-tmux-ensure`, `ai-watch` (with `ai-watch-relay`), `ai-log` and `~/.config/tmux/ai.conf` for a dedicated AI tmux server, logs its panes to files and restores it at boot. With `ai_workstation_cloudflared_ssh_tunnel=true`, installs `cloudflared` and a systemd user service that keeps a Cloudflare Tunnel for SSH connected. With `ai_workstation_ai_browser=true`, deploys the AI browser stack (KasmVNC screen, Chrome and read-only viewer) and `ai-browser-shot`. See [AI workstation and remote SSH](#ai-workstation-and-remote-ssh). |
+| `ai_workstation` | | Opt-in. With `ai_workstation_enabled=true`, deploys `ai-tmux-ensure`, `ai-watch` (with `ai-watch-relay`), `ai-log` and `~/.config/tmux/ai.conf` for a dedicated AI tmux server, logs its panes to files and restores it at boot. With `ai_workstation_cloudflared_ssh_tunnel=true`, installs `cloudflared` and a systemd user service that keeps a Cloudflare Tunnel for SSH connected. With `ai_workstation_ai_browser=true`, deploys the AI browser stack (KasmVNC screen, Chrome and read-only viewer) and `ai-browser-shot`. With `ai_workstation_ai_tunnel=true`, deploys `ai-tunnel` (Linux and macOS), which turns a Cloudflare Tunnel on and off on demand. See [AI workstation and remote SSH](#ai-workstation-and-remote-ssh). |
 | `kitty` | | Installs the kitty terminal on Linux and macOS and deploys `~/.config/kitty/kitty.conf`. |
 | `iterm2` | | macOS only: installs iTerm2 via Homebrew Cask. |
 | `wsl2` | | Windows only: enables the WSL and Virtual Machine Platform features (rebooting if needed), updates the WSL kernel, sets WSL 2 as the default, installs and defaults `wsl_default_distribution`, and writes `~/.wslconfig`. |
@@ -121,6 +121,8 @@ Run `make vars` for the current list. All of these can be overridden with
 | `ai_workstation_cloudflared_ssh_tunnel` | `false` | Install `cloudflared` and run a Cloudflare Tunnel for SSH (Linux). |
 | `ai_workstation_cloudflared_ssh_token_file` | `~/.secrets/cloudflared-ssh.tok` | File holding the tunnel token, created by you and never committed. |
 | `ai_workstation_ai_browser` | `false` | Deploy the AI browser stack (KasmVNC viewer) and `ai-browser-shot` (Linux). |
+| `ai_workstation_ai_tunnel` | `false` | Deploy `ai-tunnel`, which turns a Cloudflare Tunnel on and off on demand (Linux and macOS). |
+| `ai_workstation_ai_tunnel_mode` | `on-demand` | Mode written to a new `~/.config/ai-tunnel/config`: `on-demand` or `always-on`. An existing file is never changed. |
 | `wsl_default_distribution` | `Ubuntu` | WSL distro to install. A bare name tracks the newest stable LTS; pin (e.g. `Ubuntu-24.04`) for reproducibility. |
 
 Larger structures — the winget package list, the created Windows directories,
@@ -131,7 +133,7 @@ via inventory vars.
 ## AI workstation and remote SSH
 
 The `ai_workstation` role sets up a Linux workstation so AI coding agents can
-work on it over SSH without getting in the way of the person who owns it. Both
+work on it over SSH without getting in the way of the person who owns it. All
 parts are opt-in, so a normal `make provision` changes nothing here:
 
 ```bash
@@ -141,6 +143,9 @@ make provision ARGS="-e ai_workstation_enabled=true --tags ai-workstation"
 
 # cloudflared plus a systemd user service that keeps an SSH tunnel connected
 make provision ARGS="-e ai_workstation_cloudflared_ssh_tunnel=true --tags ai-workstation"
+
+# ai-tunnel, to turn a tunnel on and off by hand (Linux and macOS)
+make provision ARGS="-e ai_workstation_ai_tunnel=true --tags ai-workstation"
 ```
 
 The helpers need `tmux` 3.2 or newer, which the `tmux` role installs. The AI
@@ -162,6 +167,8 @@ signed in by you; the role does not manage them.
 | `~/.config/systemd/user/ai-tmux.service` | Runs `ai-tmux-ensure` once at boot (Linux with systemd). |
 | `~/.local/bin/cloudflared` | Cloudflare's tunnel client, pinned by `ai_workstation_cloudflared_version` and checked against its SHA-256 digest. An existing install of the same version is left alone. |
 | `~/.config/systemd/user/cloudflared-ssh.service` | Runs `cloudflared tunnel run` with the token read from a private file. Enabled and started only once that file exists. |
+| `~/.local/bin/ai-tunnel` | Turns a Cloudflare Tunnel on and off by hand and stops it when idle. See [Tunnel on demand](#tunnel-on-demand-ai-tunnel). |
+| `~/.config/ai-tunnel/config` | Your settings for `ai-tunnel`, mode 0600. Created once with generic contents, then never overwritten. |
 
 Lingering is enabled for your user (`loginctl enable-linger`), so these user
 services start at boot and keep running after you log out.
@@ -359,6 +366,71 @@ command line.
 Once connected, an agent runs `ai-tmux-ensure` and works inside
 `tmux -L ai`, in its own worktree. You can watch with `ai-watch` and read back
 with `ai-log`.
+
+### Tunnel on demand: `ai-tunnel`
+
+A laptop or a desktop Mac does not need a tunnel all day. `ai-tunnel` starts one
+when you want to connect and stops it after you are done. It runs on Linux and
+macOS, including with the bash 3.2 that macOS ships.
+
+```bash
+make provision ARGS="-e ai_workstation_ai_tunnel=true --tags ai-workstation"
+
+ai-tunnel on       # start the tunnel and its idle watchdog
+ai-tunnel status   # what is running, the last activity and the idle limit
+ai-tunnel off      # stop both
+```
+
+Provisioning only installs the helper; it never starts or stops a tunnel. It
+does not install `cloudflared` on a Mac: use `brew install cloudflared`.
+
+Tell it which tunnel to run in `~/.config/ai-tunnel/config`. The file is read by
+the shell, so write `KEY=value` without spaces around the `=`. The tunnel's
+public hostname, such as `mac.example.com`, points to `ssh://localhost:22`, and
+clients connect as described above.
+
+```bash
+# A locally managed tunnel (created with cloudflared tunnel create):
+AI_TUNNEL_CONFIG=~/.cloudflared/mac.example.com.yml
+AI_TUNNEL_NAME=my-tunnel
+
+# Or a remotely managed one, with its token in a file of mode 0600:
+#AI_TUNNEL_TOKEN_FILE=~/.secrets/my-tunnel.tok
+```
+
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `AI_TUNNEL_MODE` | `on-demand` | `on-demand` or `always-on`, see below. |
+| `AI_TUNNEL_CONFIG` | unset | `cloudflared` configuration file of a locally managed tunnel. |
+| `AI_TUNNEL_NAME` | unset | Name or ID of that tunnel. When unset, the `tunnel` entry of the configuration file is used. |
+| `AI_TUNNEL_TOKEN_FILE` | unset | Used instead of `AI_TUNNEL_CONFIG`: file holding the token of a remotely managed tunnel. Needs a `cloudflared` that has `--token-file`, so the token stays out of the process list. |
+| `AI_TUNNEL_CLOUDFLARED` | found | The `cloudflared` binary. Searched for on `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. |
+| `AI_TUNNEL_IDLE_SECS` | `1800` | Stop the tunnel after this many seconds without an SSH session. |
+| `AI_TUNNEL_CHECK_SECS` | `60` | How often the watchdog checks. |
+| `AI_TUNNEL_SYSTEMD_UNIT` | `cloudflared-ssh` | The service of `always-on` mode. |
+
+Environment variables with these names override the file, for example
+`AI_TUNNEL_IDLE_SECS=7200 ai-tunnel on` for a longer limit this time.
+
+The two modes:
+
+- **`on-demand`** (the default). `on` starts `cloudflared` in the background,
+  where it outlives the SSH session that started it, together with a watchdog.
+  Any open SSH session on the machine counts as activity, whether or not it came
+  through the tunnel. After 30 minutes without one, the watchdog stops the
+  tunnel and exits. Running `on` again changes nothing except that it counts as
+  activity. Nothing starts at boot.
+- **`always-on`**, for a Linux workstation whose tunnel is the systemd user
+  service from the section above. `on` starts the service if it is stopped.
+  There is no watchdog and never an idle shutdown. `off` refuses and says so,
+  because it would cut off everyone who relies on the tunnel;
+  `ai-tunnel off --force` stops the service until the next boot or
+  `ai-tunnel on`. Set it with `-e ai_workstation_ai_tunnel_mode=always-on` when
+  the config file is first created, or edit the file.
+
+`ai-tunnel status` exits 0 when the tunnel is running and 1 when it is not.
+Logs and pid files are in `~/.local/state/ai-tunnel` (mode 0700).
+`make test-ai-tunnel` runs the tests, which use a fake `cloudflared`.
 
 ## SSH hosts
 

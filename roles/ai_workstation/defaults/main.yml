@@ -61,3 +61,13 @@ ai_workstation_ai_browser_boot_service: true  ## Enable the ai-browser systemd u
 # webhook when an agent looks stopped or is waiting for an answer. It never
 # types into a pane. Off unless asked for.
 ai_workstation_stall_watch: false  ## Deploy ai-stall-watch and its 3-minute systemd user timer (Linux)
+
+# ai-tunnel starts and stops a Cloudflare Tunnel by hand (ai-tunnel on, off,
+# status) and stops it again when no SSH session has been open for a while. It
+# is installed on Linux and macOS. The tunnel itself is configured by you, in
+# ~/.config/ai-tunnel/config on the machine. Deploying never starts or stops a
+# tunnel.
+ai_workstation_ai_tunnel: false  ## Deploy ai-tunnel, which turns a Cloudflare Tunnel on and off on demand (Linux and macOS)
+# Only used to create ~/.config/ai-tunnel/config when there is none. Use
+# always-on where ai_workstation_cloudflared_ssh_tunnel keeps the tunnel up.
+ai_workstation_ai_tunnel_mode: on-demand  ## Mode written to a new ai-tunnel config: on-demand or always-on

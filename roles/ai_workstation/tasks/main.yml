@@ -21,3 +21,12 @@
     - ai_workstation_ai_browser | bool
     - ansible_facts["system"] == "Linux"
   tags: [install, config]
+
+# Opt-in (-e ai_workstation_ai_tunnel=true): ai-tunnel, which turns a Cloudflare
+# Tunnel on and off by hand. Not limited to Linux: it is made for Macs too.
+- name: Set up ai-tunnel
+  ansible.builtin.import_tasks: ai_tunnel.yml
+  when:
+    - ai_workstation_ai_tunnel | bool
+    - ansible_facts["os_family"] != "Windows"
+  tags: [config]

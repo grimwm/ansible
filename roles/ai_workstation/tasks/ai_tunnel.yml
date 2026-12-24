@@ -1,0 +1,37 @@
+---
+# ai-tunnel turns a Cloudflare Tunnel to this machine on and off by hand, on
+# Linux and macOS. Which tunnel to run is private, so it is not known here: you
+# write it into ~/.config/ai-tunnel/config on the machine.
+#
+# Deploying never starts or stops a tunnel or the always-on service.
+- name: Check the ai-tunnel mode
+  ansible.builtin.assert:
+    that: ai_workstation_ai_tunnel_mode in ["on-demand", "always-on"]
+    fail_msg: ai_workstation_ai_tunnel_mode must be on-demand or always-on
+    quiet: true
+
+- name: Ensure the helper directory exists for ai-tunnel
+  ansible.builtin.file:
+    path: "{{ ai_workstation_bin_dir | expanduser }}"
+    state: directory
+    mode: "0755"
+
+- name: Deploy ai-tunnel
+  ansible.builtin.copy:
+    src: ai-tunnel
+    dest: "{{ ai_workstation_bin_dir | expanduser }}/ai-tunnel"
+    mode: "0755"
+
+- name: Ensure the ai-tunnel configuration directory exists
+  ansible.builtin.file:
+    path: "{{ ansible_facts['env']['HOME'] }}/.config/ai-tunnel"
+    state: directory
+    mode: "0700"
+
+# Only a starting point: an existing file is yours and is never overwritten.
+- name: Create the ai-tunnel configuration if there is none
+  ansible.builtin.template:
+    src: ai-tunnel.config.j2
+    dest: "{{ ansible_facts['env']['HOME'] }}/.config/ai-tunnel/config"
+    mode: "0600"
+    force: false
