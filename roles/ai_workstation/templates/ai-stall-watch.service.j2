@@ -1,0 +1,7 @@
+# Managed by Ansible: the ai_workstation role of https://github.com/grimwm/ansible
+[Unit]
+Description=Check AI tmux agents for stalls and waiting questions
+
+[Service]
+Type=oneshot
+ExecStart={{ ai_workstation_bin_dir | expanduser }}/ai-stall-watch

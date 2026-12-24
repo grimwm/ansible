@@ -160,3 +160,73 @@
     - ansible_facts["system"] == "Linux"
     - ansible_facts["service_mgr"] == "systemd"
     - (ansible_facts["env"]["HOME"] ~ "/.config/systemd/user/sff-tmp-cleanup.timer") is exists
+
+# ai-stall-watch looks at the AI tmux windows and, when an agent looks stopped
+# or is waiting for an answer, posts to a webhook that wakes the watching
+# agent. It never types into a pane. The webhook secret is not kept in this
+# repository: the script reads it from ~/.config/ai-stall-watch/webhook.secret.
+- name: Deploy ai-stall-watch
+  ansible.builtin.copy:
+    src: ai-stall-watch
+    dest: "{{ ai_workstation_bin_dir | expanduser }}/ai-stall-watch"
+    mode: "0755"
+  when: ai_workstation_stall_watch | bool
+
+- name: Run ai-stall-watch on a timer
+  when:
+    - ai_workstation_stall_watch | bool
+    - ansible_facts["system"] == "Linux"
+    - ansible_facts["service_mgr"] == "systemd"
+  block:
+    - name: Ensure the systemd user unit directory exists for ai-stall-watch
+      ansible.builtin.file:
+        path: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user"
+        state: directory
+        mode: "0755"
+
+    - name: Install the ai-stall-watch service
+      ansible.builtin.template:
+        src: ai-stall-watch.service.j2
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/ai-stall-watch.service"
+        mode: "0644"
+      notify: Reload systemd user units
+
+    - name: Install the ai-stall-watch timer
+      ansible.builtin.copy:
+        src: ai-stall-watch.timer
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/ai-stall-watch.timer"
+        mode: "0644"
+      notify: Reload systemd user units
+
+    - name: Flush handlers so the ai-stall-watch units are known
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start the ai-stall-watch timer
+      ansible.builtin.systemd_service:
+        name: ai-stall-watch.timer
+        scope: user
+        enabled: true
+        state: started
+      when: not ansible_check_mode
+
+# Turning ai-stall-watch off stops and disables its timer if an earlier run
+# installed it. A timer that was never installed is not an error. The unit
+# file is looked for on the machine being provisioned, not on the controller.
+- name: Turn the ai-stall-watch timer off
+  when:
+    - not ai_workstation_stall_watch | bool
+    - ansible_facts["system"] == "Linux"
+    - ansible_facts["service_mgr"] == "systemd"
+  block:
+    - name: Check whether the ai-stall-watch timer is installed
+      ansible.builtin.stat:
+        path: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/ai-stall-watch.timer"
+      register: ai_workstation_stall_watch_timer
+
+    - name: Stop and disable the ai-stall-watch timer when it is turned off
+      ansible.builtin.systemd_service:
+        name: ai-stall-watch.timer
+        scope: user
+        enabled: false
+        state: stopped
+      when: ai_workstation_stall_watch_timer.stat.exists

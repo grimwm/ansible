@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+# Managed by Ansible: the ai_workstation role of https://github.com/grimwm/ansible
+"""ai-stall-watch: wake a Grok Bot routine when an AI agent on this machine
+looks stopped, or is waiting for someone to answer a question.
+
+It only looks. It never types into a tmux pane.
+
+Each run inspects the windows of the dedicated AI tmux server (tmux -L ai).
+A window is reported when:
+  waiting  the pane shows a question, permission prompt, or choice dialog
+           and the agent is not producing new output;
+  stopped  the agent is idle at its prompt, has no background shell or child
+           work still running, and the pane has not changed for IDLE_SECONDS;
+  exited   the pane's program is no longer the agent while the window is
+           still on the watch list.
+A pane that is idle only because a background job is still running is not
+reported.
+
+The same stall is reported once. It is reported again only if it is still
+there after REPEAT_SECONDS, so a missed wake is retried without flooding.
+A report counts as delivered only when the webhook accepts it. If the POST
+fails, a short message goes to stderr, the exit status is still 0 so the
+timer keeps running, and the next run sends the report again.
+
+Configuration, all optional, in ~/.config/ai-stall-watch/config (KEY=VALUE):
+  WINDOWS          space-separated tmux window names to watch. Empty means
+                   every window whose pane runs claude, muse, or grok.
+  WEBHOOK_URL      routine webhook URL to POST to.
+  SECRET_FILE      file holding the webhook bearer secret (mode 0600).
+  IDLE_SECONDS     default 240
+  REPEAT_SECONDS   default 1200
+Without WEBHOOK_URL or the secret file nothing is sent and nothing is recorded
+as delivered: each run prints one short line with the number of stalls seen,
+and the stalls are reported once the webhook is configured. The full report
+is printed only by --dry-run.
+
+Usage:
+  ai-stall-watch            check and notify
+  ai-stall-watch --dry-run  print what would be sent, send nothing
+"""
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+HOME = os.path.expanduser("~")
+CONF_DIR = os.path.join(HOME, ".config", "ai-stall-watch")
+STATE_DIR = os.path.join(HOME, ".local", "state", "ai-stall-watch")
+SOCKET = os.environ.get("AI_TMUX_SOCKET", "ai")
+
+QUESTION_MARKERS = (
+    "Do you want",
+    "Would you like",
+    "Enter to confirm",
+    "Esc to cancel",
+    "Allow this",
+    "don't ask again",
+    "Yes, and",
+    "❯ 1.",
+    "1. Yes",
+)
+BUSY_MARKERS = (
+    "esc to interrupt",
+    "Thinking",
+    "Brewing",
+    "Wrangling",
+    "Running…",
+    "Running...",
+)
+BACKGROUND_MARKERS = (
+    "shell still running",
+    "background task",
+    "background agent",
+)
+
+
+def read_config():
+    cfg = {
+        "WINDOWS": "",
+        "WEBHOOK_URL": "",
+        "SECRET_FILE": os.path.join(CONF_DIR, "webhook.secret"),
+        "IDLE_SECONDS": "240",
+        "REPEAT_SECONDS": "1200",
+    }
+    path = os.path.join(CONF_DIR, "config")
+    if os.path.isfile(path):
+        with open(path) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                cfg[key.strip()] = value.strip().strip('"').strip("'")
+    return cfg
+
+
+def tmux(*args):
+    return subprocess.run(
+        ["tmux", "-L", SOCKET, *args],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+def windows():
+    out = tmux(
+        "list-windows",
+        "-a",
+        "-F",
+        "#{pane_id}\t#{session_name}\t#{window_name}\t#{pane_pid}\t#{pane_current_command}",
+    )
+    rows = []
+    for line in out.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 5:
+            rows.append(parts)
+    return rows
+
+
+def pane_text(pane_id):
+    out = tmux("capture-pane", "-p", "-t", pane_id, "-S", "-40")
+    return out.stdout
+
+
+def descendants(pid):
+    kids = subprocess.run(
+        ["ps", "-o", "pid=", "--ppid", str(pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.split()
+    found = list(kids)
+    for kid in kids:
+        found.extend(descendants(kid))
+    return found
+
+
+def child_commands(pid):
+    cmds = []
+    for kid in descendants(pid):
+        cmd = subprocess.run(
+            ["ps", "-o", "cmd=", "-p", kid],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        if cmd:
+            cmds.append(cmd)
+    return cmds
+
+
+WORK_TOKENS = (
+    "git ",
+    "jest",
+    "playwright",
+    "go test",
+    "make ",
+    "muse",
+    "coderabbit",
+    "npm ",
+    "lefthook",
+    "podman",
+)
+
+
+def classify(text, command, children):
+    tail = "\n".join(text.splitlines()[-25:])
+    busy = any(marker in tail for marker in BUSY_MARKERS)
+    background = any(marker in text for marker in BACKGROUND_MARKERS)
+    working_child = any(token in cmd for cmd in children for token in WORK_TOKENS)
+    question = any(marker in tail for marker in QUESTION_MARKERS)
+    agent_alive = any(name in command for name in ("claude", "muse", "grok", "node"))
+    # Running work is never reported, so it is checked before the reportable
+    # states. Once the agent has exited, the busy and background markers left
+    # on the pane are stale text, so only a running child process counts.
+    if working_child:
+        return "working"
+    if not agent_alive:
+        return "exited"
+    if busy or background:
+        return "working"
+    if question:
+        return "waiting"
+    if "❯" in tail:
+        return "idle"
+    return "working"
+
+
+def load_state():
+    path = os.path.join(STATE_DIR, "state.json")
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    path = os.path.join(STATE_DIR, "state.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(state, fh)
+    os.replace(tmp, path)
+
+
+def mark_reported(state, entries, now):
+    for entry in entries:
+        entry["reported_at"] = now
+    save_state(state)
+
+
+def notify(url, secret, payload):
+    body = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + secret,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.status
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Report AI tmux agents that look stopped or are waiting for an answer."
+    )
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    cfg = read_config()
+    idle_seconds = int(cfg["IDLE_SECONDS"])
+    repeat_seconds = int(cfg["REPEAT_SECONDS"])
+    wanted = cfg["WINDOWS"].split()
+    now = time.time()
+    state = load_state()
+    reports = []
+    reported = []
+    seen = set()
+
+    panes = windows()
+    for pane_id, session, window, pid, command in panes:
+        # A linked session (ai-watch makes one) lists the same pane again.
+        if pane_id in seen:
+            continue
+        seen.add(pane_id)
+        if wanted:
+            if window not in wanted:
+                continue
+        elif not any(name in command for name in ("claude", "muse", "grok")):
+            continue
+        text = pane_text(pane_id)
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        children = child_commands(pid)
+        kind = classify(text, command, children)
+        prev = state.get(pane_id)
+        if not prev or prev.get("digest") != digest:
+            state[pane_id] = {
+                "digest": digest,
+                "changed_at": now,
+                "reported_at": 0,
+                "kind": kind,
+            }
+            prev = state[pane_id]
+        unchanged = now - float(prev.get("changed_at", now))
+        stalled = kind == "exited" or (
+            kind == "waiting" and unchanged >= min(60, idle_seconds)
+        ) or (
+            kind == "idle" and unchanged >= idle_seconds
+        )
+        if not stalled:
+            if kind == "working":
+                prev["reported_at"] = 0
+            continue
+        last = float(prev.get("reported_at", 0))
+        if last and now - last < repeat_seconds:
+            continue
+        reported.append(prev)
+        reports.append(
+            {
+                "session": session,
+                "window": window,
+                "reason": "stopped" if kind == "idle" else kind,
+                "unchanged_seconds": int(unchanged),
+                "command": command,
+                "pane": "\n".join(text.splitlines()[-30:]),
+            }
+        )
+
+    # A pane id is not reused while the tmux server lives, so entries for
+    # panes that are gone are dropped. An empty listing drops nothing.
+    live = {row[0] for row in panes}
+    if live:
+        for key in [key for key in state if key not in live]:
+            del state[key]
+
+    # Pane observations are saved now. reported_at is set only once a report
+    # has gone out, so a failed POST is retried on the next run.
+    if not args.dry_run:
+        save_state(state)
+    if not reports:
+        if args.dry_run:
+            print("nothing looks stopped")
+        return 0
+
+    payload = {
+        "source": "ai-stall-watch",
+        "host": os.uname().nodename,
+        "stalls": reports,
+    }
+    secret_file = os.path.expanduser(cfg["SECRET_FILE"])
+    secret = ""
+    if os.path.isfile(secret_file):
+        with open(secret_file) as fh:
+            secret = fh.read().strip()
+    if args.dry_run:
+        print(json.dumps(payload, indent=2))
+        return 0
+    if not cfg["WEBHOOK_URL"] or not secret:
+        # Nothing was delivered, so reported_at stays unset and the stalls go
+        # out once the webhook is configured. One line, not the report: this
+        # runs every few minutes.
+        print(
+            "ai-stall-watch: %d stall%s seen; webhook URL or secret is not"
+            " configured, nothing sent"
+            % (len(reports), "" if len(reports) == 1 else "s"),
+            file=sys.stderr,
+        )
+        return 0
+    # The message names only the error type or HTTP status: the URL and the
+    # secret never reach the journal.
+    try:
+        status = notify(cfg["WEBHOOK_URL"], secret, payload)
+    except urllib.error.HTTPError as err:
+        print(
+            "ai-stall-watch: webhook answered HTTP %s; will retry next run" % err.code,
+            file=sys.stderr,
+        )
+        return 0
+    except (OSError, ValueError, http.client.HTTPException) as err:
+        print(
+            "ai-stall-watch: webhook POST failed (%s); will retry next run"
+            % type(err).__name__,
+            file=sys.stderr,
+        )
+        return 0
+    if not 200 <= status < 300:
+        print(
+            "ai-stall-watch: webhook answered HTTP %s; will retry next run" % status,
+            file=sys.stderr,
+        )
+        return 0
+    mark_reported(state, reported, now)
+    print("ai-stall-watch: notified, HTTP %s" % status)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
