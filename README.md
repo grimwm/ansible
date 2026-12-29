@@ -122,10 +122,6 @@ the git alias list, and the `.wslconfig` resource limits — live in the
 corresponding `roles/*/defaults/main.yml` and are meant to be overridden there or
 via inventory vars.
 
-The `ai_workstation` role moved to a private repository. Its
-`ai_workstation_*` variables and its `ai-workstation` and `ai` tags now do
-nothing here, and whatever it installed on a machine is left in place.
-
 ## SSH hosts
 
 Host names and login names are personal, so none are kept in this repository.
