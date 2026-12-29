@@ -1,12 +1,11 @@
 # yaml-language-server: $schema=https://storage.googleapis.com/coderabbit_public_assets/schema.v2.json
 #
-# Foundry-managed CodeRabbit config. Dropped into a repo as `.coderabbit.yaml` by
-# the foundry `pr-review-local` skill, which ALSO tailors the `path_instructions`
-# block to whatever stack it detects in the repo. The blocks below are the
-# always-on baseline; the skill appends stack-specific entries.
+# Foundry-managed CodeRabbit config. The foundry `pr-review-local` skill drops it
+# into a repo as `.coderabbit.yaml` and tailors `path_instructions` to the
+# detected stack, appending stack-specific entries to the always-on baseline.
 #
-# Profile is `assertive` on purpose: we want the strict, opinionated reviewer for
-# a local pre-PR gate, not the gentle default.
+# `assertive` is deliberate: a local pre-PR gate wants the strict, opinionated
+# reviewer, not the gentle default.
 language: en-US
 early_access: false
 
@@ -18,9 +17,8 @@ reviews:
   review_status: true
   collapse_walkthrough: false
 
-  # Strict, cross-cutting adversarial security pass on EVERY file. This is the
-  # baseline that always applies regardless of stack — the skill layers
-  # stack-specific instructions on top.
+  # The "**" entry is the security baseline for every file, whatever the stack;
+  # the skill layers stack-specific instructions on top.
   path_instructions:
     - path: "**"
       instructions: >
@@ -62,7 +60,6 @@ reviews:
     # Multi-language static security analysis (taint, injection, authz).
     semgrep:
       enabled: true
-    # Shell script correctness/safety.
     shellcheck:
       enabled: true
     # YAML / GitHub Actions / config hygiene.
@@ -72,7 +69,6 @@ reviews:
       enabled: true
     checkov:
       enabled: true
-    # Markdown docs.
     markdownlint:
       enabled: true
 
