@@ -1,9 +1,0 @@
-# Managed by Ansible: the ai_workstation role of https://github.com/grimwm/ansible
-[Unit]
-Description=Prune stale temporary files in /tmp and old scratch files in ~/tmp
-
-[Service]
-Type=oneshot
-ExecStart={{ ai_workstation_bin_dir | expanduser }}/sff-tmp-cleanup
-Nice=10
-IOSchedulingClass=idle
