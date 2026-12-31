@@ -77,14 +77,24 @@
         mode: "0700"
       when: ssh_client_reuse_connections | bool
 
+    # Kept outside config.d, so that no wildcard Include can still read it.
+    - name: Keep a copy of a connection reuse file the role did not write
+      ansible.builtin.copy:
+        src: "{{ ssh_earlier_files.results[1].stat.path }}"
+        dest: "{{ ansible_facts['env']['HOME'] }}/.ssh/connection-reuse.conf.pre-ansible"
+        remote_src: true
+        mode: "0600"
+      when:
+        - ssh_client_reuse_connections | bool
+        - ssh_earlier_files.results[1].stat.exists
+        - not ssh_reuse_written | bool
+
     - name: Write the connection reuse settings
       ansible.builtin.template:
         src: connection-reuse.conf.j2
         dest: "{{ ansible_facts['env']['HOME'] }}/.ssh/config.d/connection-reuse.conf"
         mode: "0600"
         validate: ssh -G -F %s localhost
-        # Someone's own file of this name is kept beside the new one.
-        backup: "{{ not ssh_reuse_written | bool }}"
       when: ssh_client_reuse_connections | bool
 
     - name: Look for an existing SSH config

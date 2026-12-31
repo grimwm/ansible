@@ -161,7 +161,8 @@ make provision ARGS="--tags ssh -e ssh_client_reuse_connections=true"
 ```
 
 Set it in inventory host or group vars to keep it on: a later run without it
-turns it off again. The role writes a `Host *` block to
+turns it off again. The role writes a `Host` block for
+`ssh_client_reuse_hosts` (every host by default) to
 `~/.ssh/config.d/connection-reuse.conf`, includes it from the managed block in
 `~/.ssh/config`, and creates `~/.ssh/cm` for the sockets. `ssh` uses the first
 value it finds, so these settings win over ones you write by hand below the
@@ -174,7 +175,7 @@ connections, exclude it, for example with
 `ssh_client_reuse_hosts: "* !bastion !bastion.example.com"`. The patterns match
 the name you type after `ssh`, not the `HostName` behind it, so list every name
 you use for that host. A `connection-reuse.conf` the role did not write is
-backed up beside the new one.
+first copied to `~/.ssh/connection-reuse.conf.pre-ansible`.
 
 ## Neovim
 

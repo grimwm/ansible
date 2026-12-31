@@ -161,8 +161,9 @@ class ConnectionReuseTest(unittest.TestCase):
         self.reuse.write_text("# mine\n")
         self.provision(*ENABLE)
         self.provision(*ENABLE, "-e", "ssh_client_control_persist=1m")
-        backups = list(self.reuse.parent.glob("connection-reuse.conf.*"))
-        self.assertEqual([path.read_text() for path in backups], ["# mine\n"])
+        kept = self.ssh / "connection-reuse.conf.pre-ansible"
+        self.assertEqual(kept.read_text(), "# mine\n")
+        self.assertEqual(list(self.reuse.parent.iterdir()), [self.reuse])
 
 
 if __name__ == "__main__":
