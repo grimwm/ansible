@@ -19,13 +19,37 @@
       (see "SSH hosts" in README.md) and run the playbook again.
   when: ssh_hosts | length == 0
 
+# What earlier runs left behind decides what this one has to keep or undo.
+- name: Look for SSH files written by an earlier run
+  ansible.builtin.stat:
+    path: "{{ ansible_facts['env']['HOME'] }}/.ssh/config.d/{{ item }}"
+  loop:
+    - hosts.conf
+    - connection-reuse.conf
+  register: ssh_earlier_files
+
+# A connection-reuse.conf without the role's header is someone's own file.
+- name: Read the earlier connection reuse file
+  ansible.builtin.slurp:
+    src: "{{ ssh_earlier_files.results[1].stat.path }}"
+  register: ssh_reuse_read
+  when: ssh_earlier_files.results[1].stat.exists
+
+- name: Decide which SSH settings to write
+  ansible.builtin.set_fact:
+    ssh_write_hosts: "{{ ssh_hosts | length > 0 or ssh_hosts_file_stat.stat.exists }}"
+    ssh_reuse_written: >-
+      {{ 'Managed by Ansible: the ssh role'
+         in (ssh_reuse_read.content | default('') | b64decode) }}
+
 # The hosts live in a file of their own, which ~/.ssh/config includes, so this
 # role owns one whole file and never rewrites a Host block written by hand.
 # A list that exists but has been emptied still writes the file, so hosts
 # removed from the list are removed from the machine.
-- name: Write the SSH hosts and include them
-  when: ssh_hosts | length > 0 or ssh_hosts_file_stat.stat.exists
+- name: Write the SSH settings and include them
+  when: ssh_write_hosts or ssh_client_reuse_connections | bool or ssh_reuse_written
   vars:
+    ssh_include_hosts: "{{ ssh_write_hosts or ssh_earlier_files.results[0].stat.exists }}"
     ssh_config_path: "{{ ansible_facts['env']['HOME'] }}/.ssh/config"
     ssh_block_marker: "# {mark} ANSIBLE MANAGED - ssh hosts"
   block:
@@ -44,6 +68,22 @@
         dest: "{{ ansible_facts['env']['HOME'] }}/.ssh/config.d/hosts.conf"
         mode: "0600"
         validate: ssh -G -F %s localhost
+      when: ssh_write_hosts
+
+    - name: Ensure the shared connection socket directory exists
+      ansible.builtin.file:
+        path: "{{ ansible_facts['env']['HOME'] }}/.ssh/cm"
+        state: directory
+        mode: "0700"
+      when: ssh_client_reuse_connections | bool
+
+    - name: Write the connection reuse settings
+      ansible.builtin.template:
+        src: connection-reuse.conf.j2
+        dest: "{{ ansible_facts['env']['HOME'] }}/.ssh/config.d/connection-reuse.conf"
+        mode: "0600"
+        validate: ssh -G -F %s localhost
+      when: ssh_client_reuse_connections | bool
 
     - name: Look for an existing SSH config
       ansible.builtin.stat:
@@ -75,7 +115,7 @@
     # The path is absolute because ssh reads a relative one from the real home
     # directory, wherever the including file is. The comment travels with the
     # Include so whoever opens the file sees where the hosts come from.
-    - name: Include the SSH hosts from ~/.ssh/config
+    - name: Include the SSH settings from ~/.ssh/config
       ansible.builtin.blockinfile:
         path: "{{ ssh_config_path }}"
         marker: "{{ ssh_block_marker }}"
@@ -88,8 +128,29 @@
           #   make provision ARGS="--tags ssh"
           # in a checkout of that repository. Everything outside this block is
           # yours: Ansible leaves it alone.
+          {% if ssh_include_hosts | bool %}
           Include "{{ ansible_facts['env']['HOME'] }}/.ssh/config.d/hosts.conf"
+          {% endif %}
+          {% if ssh_client_reuse_connections | bool %}
+          Include "{{ ansible_facts['env']['HOME'] }}/.ssh/config.d/connection-reuse.conf"
+          {% endif %}
         # Keep a blank line between the block and whatever the user wrote below.
         append_newline: true
         create: true
         mode: "0600"
+      when: ssh_include_hosts | bool or ssh_client_reuse_connections | bool
+
+    # Only reuse was ever included, so nothing is left for the block to hold.
+    - name: Remove an SSH block with nothing left to include
+      ansible.builtin.blockinfile:
+        path: "{{ ssh_config_path }}"
+        marker: "{{ ssh_block_marker }}"
+        state: absent
+      when: not (ssh_include_hosts | bool or ssh_client_reuse_connections | bool)
+
+    # Last, so a run that failed above still finds the file and cleans up again.
+    - name: Remove the connection reuse settings
+      ansible.builtin.file:
+        path: "{{ ansible_facts['env']['HOME'] }}/.ssh/config.d/connection-reuse.conf"
+        state: absent
+      when: ssh_reuse_written | bool and not ssh_client_reuse_connections | bool
