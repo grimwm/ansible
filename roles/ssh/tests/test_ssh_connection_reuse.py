@@ -106,6 +106,12 @@ class ConnectionReuseTest(unittest.TestCase):
         self.assertEqual(options["serveraliveinterval"], "5")
         self.assertEqual(options["serveralivecountmax"], "7")
 
+    def test_hosts_can_be_kept_off_shared_connections(self):
+        self.provision(*ENABLE, "-e", '{"ssh_client_reuse_hosts": "* !bastion"}')
+        self.assertEqual(self.effective("web")["controlmaster"], "auto")
+        self.assertEqual(self.effective("bastion")["controlmaster"], "false")
+        self.assertNotIn("controlpath", self.effective("bastion"))
+
     def test_disabling_keeps_the_hosts(self):
         self.write_user_config()
         self.write_hosts_list()

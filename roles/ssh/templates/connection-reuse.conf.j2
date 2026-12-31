@@ -6,7 +6,7 @@
 # Reusing one connection avoids hundreds of short SSH sessions, which can pile
 # up as stale systemd-logind sessions on the remote machine.
 
-Host *
+Host {{ ssh_client_reuse_hosts }}
     ControlMaster auto
     ControlPath ~/.ssh/cm/%C
     ControlPersist {{ ssh_client_control_persist }}
