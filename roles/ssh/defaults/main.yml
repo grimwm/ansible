@@ -12,6 +12,7 @@ ssh_hosts: []
 # short SSH sessions, which can pile up as stale systemd-logind sessions on the
 # remote machine.
 ssh_client_reuse_connections: false  ## Share one SSH connection per host (true|false)
+# The patterns match the name typed after ssh, not the HostName behind it.
 ssh_client_reuse_hosts: "*"  ## Host patterns that share connections, e.g. '* !bastion'
 ssh_client_control_persist: 10m  ## How long an idle shared connection stays open
 ssh_client_server_alive_interval: 30  ## Seconds between keepalives on a shared connection

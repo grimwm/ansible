@@ -83,6 +83,8 @@
         dest: "{{ ansible_facts['env']['HOME'] }}/.ssh/config.d/connection-reuse.conf"
         mode: "0600"
         validate: ssh -G -F %s localhost
+        # Someone's own file of this name is kept beside the new one.
+        backup: "{{ not ssh_reuse_written | bool }}"
       when: ssh_client_reuse_connections | bool
 
     - name: Look for an existing SSH config

@@ -156,6 +156,14 @@ class ConnectionReuseTest(unittest.TestCase):
         self.provision()
         self.assertEqual(self.reuse.read_text(), "# mine\n")
 
+    def test_enabling_backs_up_a_file_the_role_did_not_write(self):
+        self.reuse.parent.mkdir(parents=True)
+        self.reuse.write_text("# mine\n")
+        self.provision(*ENABLE)
+        self.provision(*ENABLE, "-e", "ssh_client_control_persist=1m")
+        backups = list(self.reuse.parent.glob("connection-reuse.conf.*"))
+        self.assertEqual([path.read_text() for path in backups], ["# mine\n"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -171,7 +171,10 @@ stays.
 While a shared connection is open, a new session reuses it without asking again
 for a key touch, agent confirmation or second factor. To keep a host off shared
 connections, exclude it, for example with
-`ssh_client_reuse_hosts: "* !bastion"`.
+`ssh_client_reuse_hosts: "* !bastion !bastion.example.com"`. The patterns match
+the name you type after `ssh`, not the `HostName` behind it, so list every name
+you use for that host. A `connection-reuse.conf` the role did not write is
+backed up beside the new one.
 
 ## Neovim
 
