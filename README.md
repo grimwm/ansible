@@ -115,6 +115,11 @@ Run `make vars` for the current list. All of these can be overridden with
 | `golang_version` | `1.25.6` | Go toolchain version to install. |
 | `ssh_identity_file` | `~/.ssh/id_ed25519` | Key offered to every SSH host the role writes. |
 | `ssh_hosts_file` | `~/.config/workstation/ssh_hosts.yml` | Private list of SSH hosts, kept outside the repository. |
+| `ssh_client_reuse_connections` | `false` | Share one SSH connection per host; see [Connection reuse](#connection-reuse). |
+| `ssh_client_reuse_hosts` | `*` | Host patterns that share connections. |
+| `ssh_client_control_persist` | `10m` | How long an idle shared connection stays open. |
+| `ssh_client_server_alive_interval` | `30` | Seconds between keepalives. |
+| `ssh_client_server_alive_count_max` | `3` | Unanswered keepalives before disconnecting. |
 | `wsl_default_distribution` | `Ubuntu` | WSL distro to install. A bare name tracks the newest stable LTS; pin (e.g. `Ubuntu-24.04`) for reproducibility. |
 
 Larger structures — the winget package list, the created Windows directories,
@@ -144,6 +149,33 @@ make provision ARGS="--tags ssh"
 ```
 
 Hosts you write by hand elsewhere in `~/.ssh/config` are left alone.
+
+### Connection reuse
+
+Off by default. Reusing one connection per host avoids hundreds of short SSH
+sessions, which can pile up as stale systemd-logind sessions on the remote
+machine. Turn it on with:
+
+```bash
+make provision ARGS="--tags ssh -e ssh_client_reuse_connections=true"
+```
+
+Set it in inventory host or group vars to keep it on: a later run without it
+turns it off again. The role writes a `Host` block for
+`ssh_client_reuse_hosts` (every host by default) to
+`~/.ssh/config.d/connection-reuse.conf`, includes it from the managed block in
+`~/.ssh/config`, and creates `~/.ssh/cm` for the sockets. `ssh` uses the first
+value it finds, so these settings win over ones you write by hand below the
+managed block. Turning it off removes the file and its `Include`; `~/.ssh/cm`
+stays.
+
+While a shared connection is open, a new session reuses it without asking again
+for a key touch, agent confirmation or second factor. To keep a host off shared
+connections, exclude it, for example with
+`ssh_client_reuse_hosts: "* !bastion !bastion.example.com"`. The patterns match
+the name you type after `ssh`, not the `HostName` behind it, so list every name
+you use for that host. A `connection-reuse.conf` the role did not write is
+first copied to `~/.ssh/connection-reuse.conf.pre-ansible`.
 
 ## Neovim
 
@@ -195,6 +227,9 @@ the `Makefile`, the same one CI uses. It needs only `python3` with the `venv`
 module, which macOS and Fedora/RHEL include; on Debian/Ubuntu add it with
 `sudo apt install python3-venv`. On Windows run it inside WSL, like Ansible
 itself.
+
+Changes to the roles must also pass `make test`, which CI runs too. It needs
+`ansible-playbook` and `ssh`, and works in a throwaway home under `~/tmp`.
 
 If you're on `ansible-core` instead, install the collections explicitly:
 

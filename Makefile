@@ -20,7 +20,7 @@ PYTHON ?= python3
 LINT_VENV := .venv-lint
 LINT_STAMP := $(LINT_VENV)/.ansible-lint-$(ANSIBLE_LINT_VERSION)
 
-.PHONY: help vars tags lint provision provision-dev
+.PHONY: help vars tags lint test provision provision-dev
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -60,6 +60,11 @@ $(LINT_STAMP):
 
 lint: $(LINT_STAMP) ## Lint the playbook and roles (installs a pinned ansible-lint on first run)
 	. $(LINT_VENV)/bin/activate && ansible-lint
+
+# Uses the ansible-playbook already installed, against a throwaway HOME.
+test: ## Test the roles (needs ansible-playbook and ssh)
+	mkdir -p $(HOME)/tmp
+	TMPDIR=$(HOME)/tmp $(PYTHON) -B -m unittest discover -s roles/ssh/tests
 
 provision: ## Provision this machine
 	$(PLAYBOOK) $(BECOME_FLAG) $(ARGS)
